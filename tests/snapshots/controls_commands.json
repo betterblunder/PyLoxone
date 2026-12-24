@@ -137,13 +137,13 @@
     "attributes": {
       "category": "Energy",
       "device_type": "digital",
-      "friendly_name": "Breaker 1",
+      "friendly_name": "Bedroom Controller Breaker 1",
       "platform": "loxone",
       "room": "Bedroom",
       "state_uuid": "63746c3a-0112-9656-ffff-b657220313a4000018",
       "uuid": "63746c3a-0112-9656-ffff-b657220313a4000018"
     },
-    "entity_id": "binary_sensor.bedroom_breaker_1",
+    "entity_id": "binary_sensor.bedroom_bedroom_controller_breaker_1",
     "state": "on"
   },
   {
@@ -981,7 +981,7 @@
       "category": "Comfort",
       "color_mode": "brightness",
       "device_type": "Dimmer",
-      "friendly_name": "EIB Dimmer",
+      "friendly_name": "Bedroom Controller EIB Dimmer",
       "icon": "mdi:brightness-4",
       "platform": "loxone",
       "room": "Bedroom",
@@ -991,12 +991,12 @@
       "supported_features": 0,
       "uuid": "63746c3a-01a3-9422-ffff-4696d6d65723000163"
     },
-    "entity_id": "light.bedroom_eib_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_eib_dimmer",
     "state": "on"
   },
   {
     "data": {},
-    "entity_id": "light.bedroom_eib_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_eib_dimmer",
     "error": null,
     "sent": [
       [
@@ -1009,7 +1009,7 @@
   },
   {
     "data": {},
-    "entity_id": "light.bedroom_eib_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_eib_dimmer",
     "error": null,
     "sent": [
       [
@@ -1024,7 +1024,7 @@
     "data": {
       "brightness": 128
     },
-    "entity_id": "light.bedroom_eib_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_eib_dimmer",
     "error": null,
     "sent": [
       [
@@ -1041,7 +1041,7 @@
       "category": "Comfort",
       "color_mode": "brightness",
       "device_type": "Dimmer",
-      "friendly_name": "Standalone Dimmer",
+      "friendly_name": "Bedroom Controller Standalone Dimmer",
       "icon": "mdi:brightness-6",
       "platform": "loxone",
       "room": "Bedroom",
@@ -1051,12 +1051,12 @@
       "supported_features": 0,
       "uuid": "63746c3a-019f-9616-ffff-4616c6f6e652000159"
     },
-    "entity_id": "light.bedroom_standalone_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_standalone_dimmer",
     "state": "on"
   },
   {
     "data": {},
-    "entity_id": "light.bedroom_standalone_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_standalone_dimmer",
     "error": null,
     "sent": [
       [
@@ -1069,7 +1069,7 @@
   },
   {
     "data": {},
-    "entity_id": "light.bedroom_standalone_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_standalone_dimmer",
     "error": null,
     "sent": [
       [
@@ -1084,7 +1084,7 @@
     "data": {
       "brightness": 128
     },
-    "entity_id": "light.bedroom_standalone_dimmer",
+    "entity_id": "light.bedroom_bedroom_controller_standalone_dimmer",
     "error": null,
     "sent": [
       [

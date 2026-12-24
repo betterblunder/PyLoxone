@@ -12,7 +12,6 @@ from ..helpers import get_all, get_or_create_room_controller_device
 from .base import ControlDef, SetupContext
 
 FAN_SPEED_SUFFIX = " Fan Speed"
-PRESENCE_CATEGORY = "presence detection"
 
 
 # Dave: fan-coil rooms expose the real fan output as an InfoOnlyAnalog named
@@ -31,28 +30,6 @@ def _fancoil_controller(control: dict, ctx: SetupContext) -> dict | None:
         },
     )
     return controllers.get(name.removesuffix(FAN_SPEED_SUFFIX))
-
-
-# Dave: switches in the "Presence Detection" category live on the same device as
-# the room's climate entity. Rooms with more than one controller are ambiguous
-# and left out.
-def _presence_controller(control: dict, ctx: SetupContext) -> dict | None:
-    """The room controller a presence switch belongs to, if there is exactly one."""
-    if control.get("cat", "").lower() != PRESENCE_CATEGORY:
-        return None
-
-    def by_switch() -> dict[str, list[dict]]:
-        # ``control`` has the room name, not its UUID, so go by the raw controls.
-        by_room: dict[str | None, list[dict]] = {}
-        for irc in get_all(ctx.loxconfig, "IRoomControllerV2"):
-            by_room.setdefault(irc.get("room"), []).append(irc)
-        return {
-            switch["uuidAction"]: by_room.get(switch.get("room"), [])
-            for switch in get_all(ctx.loxconfig, "Switch")
-        }
-
-    controllers = ctx.cached("room_controllers_by_switch", by_switch).get(control["uuidAction"], [])
-    return controllers[0] if len(controllers) == 1 else None
 
 
 def _info_only_analog(control: dict, ctx: SetupContext) -> list:
@@ -116,10 +93,7 @@ def _text(control: dict, ctx: SetupContext) -> list:
 def _switch(control: dict, ctx: SetupContext) -> list:
     from ..switch import LoxoneSwitch
 
-    switch = LoxoneSwitch(control)
-    if irc := _presence_controller(control, ctx):
-        switch._attr_device_info = get_or_create_room_controller_device(ctx.loxconfig, irc)
-    return [switch]
+    return [LoxoneSwitch(control)]
 
 
 def _timed_switch(control: dict, ctx: SetupContext) -> list:

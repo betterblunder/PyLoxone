@@ -56,7 +56,7 @@ If your control is missing or only partly supported, please open a [feature requ
 
 | Loxone control | Home Assistant | Status | Notes |
 |---|---|---|---|
-| `IRoomControllerV2` | `climate`, `switch`, `sensor`, `binary_sensor` | 🟡 Partial | A fixed temperature for a chosen time is available as the `loxone.set_temporary_temperature` service. The comfort, economy offset and protection temperatures are read-only attributes. The room humidity is also a separate sensor, and a binary sensor shows when the controller requests shading. An analog status named `<room controller> Fan Speed` becomes a percentage sensor of a fan-coil room controller, and switches in the category *Presence Detection* are shown on the device of the only room controller in their room. |
+| `IRoomControllerV2` | `climate`, `switch`, `sensor`, `binary_sensor` | 🟡 Partial | A fixed temperature for a chosen time is available as the `loxone.set_temporary_temperature` service. The comfort, economy offset and protection temperatures are read-only attributes. The room humidity is also a separate sensor, and a binary sensor shows when the controller requests shading. An analog status named `<room controller> Fan Speed` becomes a percentage sensor of a fan-coil room controller. All other controls in the same room are shown on the room controller's device, unless the room has more than one room controller. |
 | `IRoomController` | `climate` | 🟡 Partial | Timer commands are missing. |
 | `AcControl` | `climate` | 🟡 Partial | |
 | `ClimateController`, `ClimateControllerUS` | `sensor` | 🟡 Partial | Only the heating/cooling demand is exposed. |

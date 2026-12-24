@@ -1,4 +1,4 @@
-"""Entities attached to a room controller V2: shade assist, fan speed, presence."""
+"""Entities attached to a room controller V2: shade assist, fan speed, same room."""
 
 from __future__ import annotations
 
@@ -13,7 +13,6 @@ from custom_components.loxone.binary_sensor import LoxoneDigitalSensor
 from custom_components.loxone.const import DOMAIN
 from custom_components.loxone.controls import SetupContext, build_control_entities
 from custom_components.loxone.sensor import LoxoneFanSpeedSensor, LoxoneSensor
-from custom_components.loxone.switch import LoxoneSwitch
 
 
 @pytest.fixture(autouse=True)
@@ -30,13 +29,13 @@ def _irc(uuid, name, room, fancoil=True, **states):
 
 
 def _control(uuid, name, type_, room="r1", cat="c-hvac", **extra):
-    return {"uuidAction": uuid, "name": name, "type": type_, "room": room, "cat": cat, "states": {}, **extra}
+    return {"uuidAction": uuid, "name": name, "type": type_, "room": room, "cat": cat, **{"states": {}, **extra}}
 
 
 def _build(platform, *controls):
     config = {
         "rooms": {"r1": {"name": "Den"}, "r2": {"name": "Attic"}},
-        "cats": {"c-hvac": {"name": "HVAC"}, "c-pres": {"name": "Presence Detection"}},
+        "cats": {"c-hvac": {"name": "HVAC"}},
         "controls": {c["uuidAction"]: c for c in controls},
     }
     miniserver = SimpleNamespace(temp_unit=1)
@@ -89,20 +88,32 @@ def test_other_analog_sensors_are_unchanged(name, fancoil):
     assert type(sensor) is LoxoneSensor
 
 
-def test_presence_switch_is_on_the_room_controller():
-    switch = _control("sw", "Den Occupied", "Switch", cat="c-pres")
-    (entity,) = _build(Platform.SWITCH, _irc("irc", "Den Climate", "r1"), switch)
-    assert type(entity) is LoxoneSwitch
-    assert entity.unique_id == "sw"
+@pytest.mark.parametrize(
+    ("platform", "type_"),
+    [
+        (Platform.SWITCH, "Switch"),
+        (Platform.SENSOR, "InfoOnlyAnalog"),
+        (Platform.BINARY_SENSOR, "InfoOnlyDigital"),
+        (Platform.BUTTON, "Pushbutton"),
+        (Platform.NUMBER, "Slider"),
+    ],
+)
+def test_controls_in_the_room_are_on_the_room_controller(platform, type_):
+    control = _control(
+        "ctl", "Den Thing", type_, states={"active": "ctl-active"},
+        details={"format": "%.1f", "min": 0, "max": 10, "step": 1},
+    )
+    (entity,) = _build(platform, _irc("irc", "Den Climate", "r1"), control)
+    assert entity.unique_id == "ctl"
     assert _is_room_controller_device(entity, "irc", "Den Climate")
 
 
 @pytest.mark.parametrize(
-    ("cat", "controller_rooms"),
-    [("c-hvac", ["r1"]), ("c-pres", ["r1", "r1"]), ("c-pres", ["r2"])],
-    ids=["other category", "two controllers", "other room"],
+    ("room", "controller_rooms"),
+    [("r1", ["r1", "r1"]), ("r1", ["r2"]), ("", ["", "r2"])],
+    ids=["two controllers", "other room", "no room"],
 )
-def test_other_switches_keep_their_own_device(cat, controller_rooms):
-    ircs = [_irc(f"irc{i}", f"Climate {i}", room) for i, room in enumerate(controller_rooms)]
-    (entity,) = _build(Platform.SWITCH, *ircs, _control("sw", "Den Occupied", "Switch", cat=cat))
-    assert entity.device_info["identifiers"] == {(DOMAIN, "sw")}
+def test_other_controls_keep_their_own_device(room, controller_rooms):
+    ircs = [_irc(f"irc{i}", f"Climate {i}", r) for i, r in enumerate(controller_rooms)]
+    (entity,) = _build(Platform.SWITCH, *ircs, _control("ctl", "Den Thing", "Switch", room=room))
+    assert entity.device_info["identifiers"] == {(DOMAIN, "ctl")}
