@@ -192,6 +192,16 @@ def add_room_and_cat_to_value_values(loxconfig: dict, sensor: dict):
     }
 
 
+def get_or_create_room_controller_device(loxconfig: dict, irc: dict):
+    """Device info for an IRoomControllerV2, given its raw structure-file control."""
+    return get_or_create_device(
+        irc["uuidAction"],
+        irc["name"],
+        "RoomControllerV2",
+        get_room_name_from_room_uuid(loxconfig, irc.get("room", "")),
+    )
+
+
 def get_miniserver_type(t):
     if t == 0:
         return "Miniserver (Gen 1)"

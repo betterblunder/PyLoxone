@@ -10,6 +10,10 @@ This page lists the Loxone control types and the Home Assistant entities they be
 
 If your control is missing or only partly supported, please open a [feature request](https://github.com/JoDehli/PyLoxone/issues).
 
+## Devices and rooms
+
+The entities of a Loxone room are shown on one device: the room controller's device if the room has an `IRoomControllerV2`, otherwise a device named after the room. These keep their own device: controls in Loxone's default room ("Not Assigned"), controls in a room with more than one room controller, window monitors, Intercom Gen 2 and the Miniserver.
+
 ## Lighting
 
 | Loxone control | Home Assistant | Status | Notes |
@@ -56,7 +60,7 @@ If your control is missing or only partly supported, please open a [feature requ
 
 | Loxone control | Home Assistant | Status | Notes |
 |---|---|---|---|
-| `IRoomControllerV2` | `climate`, `switch`, `sensor` | 🟡 Partial | A fixed temperature for a chosen time is available as the `loxone.set_temporary_temperature` service. The comfort, economy offset and protection temperatures are read-only attributes. The room humidity is also a separate sensor. |
+| `IRoomControllerV2` | `climate`, `switch`, `sensor`, `binary_sensor` | 🟡 Partial | A fixed temperature for a chosen time is available as the `loxone.set_temporary_temperature` service. The comfort, economy offset and protection temperatures are read-only attributes. The room humidity is also a separate sensor, and a binary sensor shows when the controller requests shading. An analog status named `<room controller> Fan Speed` becomes a percentage sensor of a fan-coil room controller. |
 | `IRoomController` | `climate` | 🟡 Partial | Timer commands are missing. |
 | `AcControl` | `climate` | 🟡 Partial | |
 | `ClimateController`, `ClimateControllerUS` | `sensor` | 🟡 Partial | Only the heating/cooling demand is exposed. |

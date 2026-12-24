@@ -382,9 +382,8 @@
       "category": "Comfort",
       "current_mode": null,
       "current_temperature": 1,
-      "demand": 0,
+      "demand": null,
       "friendly_name": "Bedroom Controller",
-      "hvac_action": "idle",
       "hvac_modes": [
         "auto",
         "off",
@@ -405,7 +404,7 @@
       "uuid": "63746c3a-0126-9647-ffff-f6f6d20436f6000038"
     },
     "entity_id": "climate.bedroom_bedroom_controller",
-    "state": "off"
+    "state": "unknown"
   },
   {
     "data": {

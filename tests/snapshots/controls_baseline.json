@@ -931,9 +931,8 @@
       "category": "Comfort",
       "current_mode": null,
       "current_temperature": null,
-      "demand": 0,
+      "demand": null,
       "friendly_name": "Bedroom Controller",
-      "hvac_action": "idle",
       "hvac_modes": [
         "auto",
         "off",
@@ -995,7 +994,7 @@
       "translation_key": "room_controller_v2",
       "unit_of_measurement": null
     },
-    "state": "off",
+    "state": "unknown",
     "unique_id": "63746c3a-0126-9647-ffff-f6f6d20436f6000038"
   },
   {

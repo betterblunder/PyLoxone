@@ -8,12 +8,43 @@ from __future__ import annotations
 
 from homeassistant.const import Platform
 
+from ..helpers import get_all, get_or_create_room_controller_device
 from .base import ControlDef, SetupContext
+
+FAN_SPEED_SUFFIX = " Fan Speed"
+
+
+# Dave: fan-coil rooms expose the real fan output as an InfoOnlyAnalog named
+# "<room controller name> Fan Speed" (wired up in Loxone Config).
+def _fancoil_controller(control: dict, ctx: SetupContext) -> dict | None:
+    """The room controller whose fan speed ``control`` reports, if any."""
+    name = control.get("name", "")
+    if not name.endswith(FAN_SPEED_SUFFIX):
+        return None
+    controllers = ctx.cached(
+        "fancoil_controllers",
+        lambda: {
+            irc["name"]: irc
+            for irc in get_all(ctx.loxconfig, "IRoomControllerV2")
+            if ((irc.get("details") or {}).get("linkedFancoils") or {}).get("useFancoil")
+        },
+    )
+    return controllers.get(name.removesuffix(FAN_SPEED_SUFFIX))
 
 
 def _info_only_analog(control: dict, ctx: SetupContext) -> list:
-    from ..sensor import LoxoneSensor
+    from ..sensor import LoxoneFanSpeedSensor, LoxoneSensor
 
+    if irc := _fancoil_controller(control, ctx):
+        # Register the room controller's device first so it keeps the
+        # controller's name rather than the fan sensor's.
+        get_or_create_room_controller_device(ctx.loxconfig, irc)
+        return [LoxoneFanSpeedSensor(**{
+            **control,
+            "type": "analog",
+            "parent_id": irc["uuidAction"],
+            "details": {**(control.get("details") or {}), "format": "%.0f%"},
+        })]
     return [LoxoneSensor(**{**control, "type": "analog"})]
 
 

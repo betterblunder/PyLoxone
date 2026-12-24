@@ -586,6 +586,19 @@ class LoxoneSensor(LoxoneEntity, SensorEntity):
         }
 
 
+class LoxoneFanSpeedSensor(LoxoneSensor):
+    """Actual fan-coil speed as a percentage, attached to its room controller.
+
+    The Fan Coil Unit Controller output is 0-10 (the analog signal driving the
+    fan), whether the speed comes from auto or a manual step.
+    """
+
+    async def event_handler(self, e):
+        if self.uuidAction in e.data:
+            self._attr_native_value = round(e.data[self.uuidAction] * 10)
+            self.async_schedule_update_ha_state()
+
+
 class LoxoneMeterSensor(LoxoneSensor, SensorEntity):
     def __init__(self, **kwargs):
         super().__init__(**kwargs)

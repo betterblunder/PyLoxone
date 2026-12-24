@@ -18,6 +18,7 @@ from homeassistant.const import Platform
 from ..helpers import add_room_and_cat_to_value_values, get_all
 from . import alarm_media, basic, covers, dimmers, fans, hvac, intercom_v2, intercoms, lights, load_manager, meters, radio, wallbox2, window_monitor
 from .base import ControlDef, SetupContext
+from .room_devices import group_by_room
 
 __all__ = [
     "INDEX",
@@ -86,7 +87,9 @@ def build_control_entities(platform: Platform, ctx: SetupContext) -> list[Any]:
                     if identity is None or identity in identities:
                         continue
                     identities.add(identity)
-                entities.extend(definition.factory(control, ctx))
+                created = definition.factory(control, ctx)
+                group_by_room(created, ctx)
+                entities.extend(created)
             except Exception:
                 _LOGGER.exception(
                     "Skipping %s control %s (%s)",

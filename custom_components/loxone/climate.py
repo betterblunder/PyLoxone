@@ -75,6 +75,10 @@ class ActiveState:
         mode = ActiveMode(base_value)
         return cls(mode=mode, value=dynamic_value)
 
+# overrideReason 6/7: the controller is heating up / cooling down ahead of
+# the next comfort period on its own schedule, which is not an override.
+IRC_V2_PREPARE_REASONS = (6, 7)
+
 class OperatingMode(Enum):
     OFF = (-1, HVACMode.OFF)
     AUTO_HEAT_COOL = (0, HVACMode.AUTO)
@@ -506,7 +510,9 @@ class LoxoneRoomControllerV2(RoomControllerActionsMixin, LoxoneEntity, ClimateEn
         self.active_state = ActiveState.from_raw(ActiveMode.OFF.value)
         self.type = "RoomControllerV2"
         self._single_comfort_temp = kwargs["details"].get("singleComfortTemperature", False)
-        self._demand = 0
+        # None until a ClimateController reports demand for this room; many
+        # setups have no ClimateController visible to the HA user at all.
+        self._demand = None
         self._setpoint_mode = kwargs.get(CONF_IRC_SETPOINT_MODE, DEFAULT_IRC_SETPOINT_MODE)
         self._override_hours = kwargs.get(CONF_IRC_OVERRIDE_HOURS, DEFAULT_IRC_OVERRIDE_HOURS)
 
@@ -659,7 +665,8 @@ class LoxoneRoomControllerV2(RoomControllerActionsMixin, LoxoneEntity, ClimateEn
 
     @property
     def is_overridden(self) -> bool:
-        return self.get_state_value("overrideReason", 0) > 0
+        reason = self.get_state_value("overrideReason", 0)
+        return reason > 0 and reason not in IRC_V2_PREPARE_REASONS
 
     @property
     def active_mode(self) -> ActiveMode:
@@ -973,6 +980,7 @@ class LoxoneRoomControllerV2(RoomControllerActionsMixin, LoxoneEntity, ClimateEn
                 return self.get_state_value("heatProtectTemperature")
             elif active == ActiveMode.OFF:
                 return None
+        return None
 
     @property
     def native_target_temperature_low(self) -> float | None:
@@ -993,23 +1001,61 @@ class LoxoneRoomControllerV2(RoomControllerActionsMixin, LoxoneEntity, ClimateEn
                 return self.get_state_value("frostProtectTemperature")
             elif active == ActiveMode.OFF:
                 return None
+        return None
 
     @property
     def hvac_action(self) -> HVACAction | None:
-        """Return the current HVAC action (heating, cooling, idle)."""
-        if self.get_state_value("openWindow"):
+        """Return the current HVAC action (heating, cooling, idle).
+
+        A ClimateController's per-room demand wins when one reports it.
+        Otherwise the room controller's own ``active`` state (1 while it is
+        calling for heating or cooling) says whether it is running, and the
+        operating mode, or the temperature in heat/cool modes, says which.
+        """
+        if self.get_state_value("operatingMode") is None:
+            return None
+        if self.operating_mode is OperatingMode.OFF or self.get_state_value("openWindow"):
             return HVACAction.OFF
-        if self.get_state_value("prepareState") == 1:
+        prepare = self.get_state_value("prepareState")
+        if prepare == 1:
             return HVACAction.PREHEATING
-        if self._demand == -1:
+        if prepare == -1:
+            # HA has no pre-cooling action
             return HVACAction.COOLING
-        if self._demand == 1:
-            return HVACAction.HEATING
+        if self._demand is not None:
+            if self._demand == -1:
+                return HVACAction.COOLING
+            if self._demand == 1:
+                return HVACAction.HEATING
+            return HVACAction.IDLE
+        if self.get_state_value("active"):
+            return self._active_direction()
         return HVACAction.IDLE
+
+    def _active_direction(self) -> HVACAction:
+        """Heating or cooling, for a room controller that is active."""
+        op_mode = self.operating_mode
+        if op_mode in (OperatingMode.AUTO_HEAT, OperatingMode.MANUAL_HEAT):
+            return HVACAction.HEATING
+        if op_mode in (OperatingMode.AUTO_COOL, OperatingMode.MANUAL_COOL):
+            return HVACAction.COOLING
+
+        # Heat/cool: heating below the middle of the comfort range, cooling
+        # above it. Without a range, compare against the single target.
+        actual = self.get_state_value("tempActual")
+        low, high = self.native_target_temperature_low, self.native_target_temperature_high
+        reference = (low + high) / 2 if low is not None and high is not None else self.get_state_value("tempTarget")
+        if actual is None or reference is None:
+            return HVACAction.HEATING
+        return HVACAction.HEATING if actual < reference else HVACAction.COOLING
 
     @property
     def hvac_mode(self) -> HVACMode | None:
         """Return hvac operation ie. heat, cool mode."""
+        # Unknown until the Miniserver has sent the operating mode, instead
+        # of reporting the OFF placeholder and drawing a false "off" span.
+        if self.get_state_value("operatingMode") is None:
+            return None
         is_auto = self.operating_mode in (OperatingMode.AUTO_HEAT_COOL, OperatingMode.AUTO_COOL, OperatingMode.AUTO_HEAT)
         if is_auto and not self.is_overridden:
             return HVACMode.AUTO
