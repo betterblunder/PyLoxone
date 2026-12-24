@@ -7,6 +7,11 @@
     "python.defaultInterpreterPath": "/usr/local/bin/python",
     "pylint.importStrategy": "fromEnvironment",
     "[python]": {
-        "editor.defaultFormatter": "charliermarsh.ruff"
-    }
+        "editor.defaultFormatter": "charliermarsh.ruff",
+        "editor.formatOnSave": false,
+        "editor.codeActionsOnSave": {
+            "source.organizeImports": "never"
+        }
+    },
+    "python-envs.defaultEnvManager": "ms-python.python:system"
 }
