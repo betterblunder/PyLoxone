@@ -1,7 +1,9 @@
 {
     "name": "JoDehli/PyLoxone",
-    "image": "mcr.microsoft.com/devcontainers/python:3.14",
-    "postCreateCommand": "scripts/setup",
+    "build": {
+        "dockerfile": ".devcontainer/Dockerfile",
+        "context": "."
+    },
     "forwardPorts": [
         8123
     ],

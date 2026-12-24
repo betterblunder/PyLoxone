@@ -5,25 +5,40 @@ For more details about this component, please refer to the documentation at
 https://github.com/JoDehli/PyLoxone
 """
 
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from enum import Enum
+from functools import partial
 import json
 import logging
 from abc import ABC
-from dataclasses import dataclass
-from enum import Enum
 
 from homeassistant.components.climate import PLATFORM_SCHEMA, ClimateEntity
 from homeassistant.components.climate.const import ClimateEntityFeature, HVACAction, HVACMode
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import PRECISION_TENTHS, UnitOfTemperature
-from homeassistant.core import HomeAssistant
+from homeassistant.const import PRECISION_TENTHS, Platform, UnitOfTemperature
+from homeassistant.core import HomeAssistant, ServiceCall
+from homeassistant.exceptions import ServiceValidationError
+from homeassistant.helpers import config_validation as cv
+from homeassistant.helpers import entity_platform
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
+from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import TemperatureConverter
+import voluptuous as vol
 from voluptuous import All, Optional, Range
 
 from . import LoxoneEntity
-from .const import CLIMATE_EVENT, CONF_HVAC_AUTO_MODE, PRESET_PAUSED_WINDOW, PRESET_SCHEDULE, SENDDOMAIN
-from .helpers import add_room_and_cat_to_value_values, get_all, get_or_create_device
+from .const import (CLIMATE_DEMAND_KEY, CLIMATE_EVENT, CONF_HVAC_AUTO_MODE, CONF_IRC_OVERRIDE_HOURS,
+                    CONF_IRC_SETPOINT_MODE, DEFAULT_IRC_OVERRIDE_HOURS,
+                    DEFAULT_IRC_SETPOINT_MODE, IRC_SETPOINT_MANUAL_OVERRIDE,
+                    PRESET_PAUSED_WINDOW, PRESET_SCHEDULE, SENDDOMAIN,
+                    SERVICE_SET_TEMPORARY_TEMPERATURE)
+from .controls import SetupContext, build_control_entities
+from .helpers import get_or_create_device, temperature_unit_from_format
+from .irc_actions import (ACTIONS as IRC_ACTIONS, IRC_OVERRIDE_MANUAL_MODE_ID,
+                          LOXONE_EPOCH, RoomControllerActionsMixin,
+                          async_handle_action)
 from .miniserver import get_miniserver_from_hass
 
 _LOGGER = logging.getLogger(__name__)
@@ -43,6 +58,10 @@ class ActiveMode(Enum):
     OFF = 4
     FIXED = 14
     FIXED_DYNAMIC = 112
+
+# Dave: modes that hold a fixed temperature, shown as one informational preset.
+FIXED_SETPOINT_MODES = (ActiveMode.MANUAL, ActiveMode.FIXED, ActiveMode.FIXED_DYNAMIC)
+PRESET_FIXED_SETPOINT = "Fixed Setpoint"
 
 @dataclass
 class ActiveState:
@@ -77,6 +96,49 @@ class OperatingMode(Enum):
                 return member
         raise ValueError(f"{mode} is not a valid number for {cls.__name__}")
 
+
+AUTO_OPERATING_MODES = (
+    OperatingMode.AUTO_HEAT_COOL,
+    OperatingMode.AUTO_HEAT,
+    OperatingMode.AUTO_COOL,
+)
+
+# Structure file (IRoomControllerV2): ``override/{modeId}/[until]/[temp]``.
+# modeId 3 is the manual mode, ``temp`` its target temperature and ``until``
+# the end of the timer in seconds since 2009-01-01. Tested on a Miniserver:
+# without ``until`` the controller stays in automatic mode and no override
+# starts, so an end time is always sent.
+
+
+def override_end_from_entries(raw) -> datetime | None:
+    """Return the end (UTC, aware) of the running manual override timer.
+
+    The state ``overrideEntries`` is a JSON list, e.g.
+    ``[{"start": 565296777, "end": 565298575, "reason": 11, "isTimer": true}]``
+    with seconds since 2009-01-01 UTC. Entries without a timer (``isTimer``
+    false, end 0) are ignored. Returns None if there is no running timer.
+    """
+    if not isinstance(raw, str) or not raw:
+        return None
+    try:
+        entries = json.loads(raw)
+    except ValueError:
+        return None
+    if not isinstance(entries, list):
+        return None
+    ends = [
+        entry["end"]
+        for entry in entries
+        if isinstance(entry, dict)
+        and entry.get("isTimer") is True
+        and isinstance(entry.get("end"), (int, float))
+        and entry["end"] > 0
+    ]
+    if not ends:
+        return None
+    return datetime(2009, 1, 1, tzinfo=timezone.utc) + timedelta(seconds=max(ends))
+
+
 PLATFORM_SCHEMA = PLATFORM_SCHEMA.extend(
     {
         Optional(CONF_HVAC_AUTO_MODE, default=0): All(int, Range(min=0, max=2)),
@@ -110,36 +172,56 @@ async def async_setup_entry(
     loxconfig = miniserver.lox_config.json
     entities = []
 
-    for climate in get_all(loxconfig, "IRoomControllerV2"):
-        climate = add_room_and_cat_to_value_values(loxconfig, climate)
-        climate.update(
-            {
-                "hass": hass,
-                CONF_HVAC_AUTO_MODE: 0,
-            }
+    entities.extend(
+        build_control_entities(
+            Platform.CLIMATE,
+            SetupContext(hass, config_entry, miniserver, loxconfig, async_add_entities),
         )
-        entities.append(LoxoneRoomControllerV2(**climate))
-
-    for climate in get_all(loxconfig, "IRoomController"):
-        climate = add_room_and_cat_to_value_values(loxconfig, climate)
-        climate.update(
-            {
-                "hass": hass,
-                CONF_HVAC_AUTO_MODE: 0,
-            }
-        )
-        entities.append(LoxoneRoomController(**climate))
-
-    for accontrol in get_all(loxconfig, "AcControl"):
-        accontrol = add_room_and_cat_to_value_values(loxconfig, accontrol)
-        accontrol.update(
-            {
-                "hass": hass,
-            }
-        )
-        entities.append(LoxoneAcControl(**accontrol))
-
+    )
     async_add_entities(entities)
+
+    platform = entity_platform.async_get_current_platform()
+    platform.async_register_entity_service(
+        SERVICE_SET_TEMPORARY_TEMPERATURE,
+        SET_TEMPORARY_TEMPERATURE_SCHEMA,
+        _async_set_temporary_temperature,
+    )
+    for name, (schema, method) in IRC_ACTIONS.items():
+        platform.async_register_entity_service(
+            name,
+            schema,
+            partial(async_handle_action, method=method, fields=[str(key) for key in schema]),
+        )
+
+
+ATTR_TEMPERATURE = "temperature"
+ATTR_DURATION = "duration"
+# The Miniserver counts ``until`` in whole seconds; shorter overrides make no sense.
+MIN_OVERRIDE_DURATION = timedelta(minutes=1)
+# Longer holds are refused: the service is meant for short, deliberate overrides.
+MAX_OVERRIDE_DURATION = timedelta(hours=24)
+
+SET_TEMPORARY_TEMPERATURE_SCHEMA = {
+    vol.Required(ATTR_TEMPERATURE): vol.Coerce(float),
+    vol.Optional(ATTR_DURATION): cv.positive_time_period,
+}
+
+
+async def _async_set_temporary_temperature(entity, call: ServiceCall) -> None:
+    """Service handler: fixed temperature for a period on an IRCv2.
+
+    Registered for the whole climate platform, so legacy room controllers
+    and AC controls are rejected with a clear error instead of failing on a
+    missing method.
+    """
+    if not isinstance(entity, LoxoneRoomControllerV2):
+        raise ServiceValidationError(
+            f"{entity.entity_id} is not a Loxone Intelligent Room Controller V2; "
+            "a temporary temperature is only supported there"
+        )
+    entity.set_temporary_temperature(
+        call.data[ATTR_TEMPERATURE], call.data.get(ATTR_DURATION)
+    )
 
 
 # IRoomController (legacy, V1) per the structure file spec. "mode" state and
@@ -168,22 +250,9 @@ IRC_RESTRICTED_COOLING_ONLY = 1
 IRC_RESTRICTED_HEATING_ONLY = 2
 
 
-def _temperature_unit_from_format(format_str: str | None) -> str:
-    """Temperature unit from a Loxone format string such as ``%.1f°F``.
-
-    The Miniserver sends temperatures in the unit set in Loxone Config;
-    the format string carries it. Celsius when it is missing or unclear.
-    """
-    
-    # Dave: short circuitting this logic for now. The format string isn't
-    # present in our setup, and our units are set to Fahrenheit.
-    return UnitOfTemperature.FAHRENHEIT
-
-    if format_str is None:
-        return UnitOfTemperature.CELSIUS
-    if "°F" in format_str or "F" in format_str:
-        return UnitOfTemperature.FAHRENHEIT
-    return UnitOfTemperature.CELSIUS
+def _celsius_to(value: float, unit: str) -> float:
+    """Convert a limit defined in °C to the entity's unit."""
+    return TemperatureConverter.convert(value, UnitOfTemperature.CELSIUS, unit)
 
 
 def _irc_int(value) -> int | None:
@@ -195,6 +264,9 @@ def _irc_int(value) -> int | None:
 
 class LoxoneRoomController(LoxoneEntity, ClimateEntity, ABC):
     """Loxone room controller (legacy, non-V2)"""
+
+    # msInfo.tempUnit, used when the format string has no unit.
+    ms_temp_unit: int | None = None
 
     def __init__(self, **kwargs):
         # Add room name to entity name for better identification in HomeKit
@@ -263,14 +335,30 @@ class LoxoneRoomController(LoxoneEntity, ClimateEntity, ABC):
         }
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the current temperature."""
         return self.get_state_value("tempActual")
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
         return self.get_state_value("tempTarget")
+
+    # Compatibility aliases for Home Assistant < 2026.11, which has no native_* API.
+    # HA 2026.11+ ignores these when native_* is present, so no deprecation warning.
+    # Remove them once the minimum supported HA version is 2026.11 or newer
+    # (see the supported-version statement in README.md).
+    @property
+    def temperature_unit(self):
+        return self.native_temperature_unit
+
+    @property
+    def current_temperature(self):
+        return self.native_current_temperature
+
+    @property
+    def target_temperature(self):
+        return self.native_target_temperature
 
     def set_temperature(self, **kwargs):
         """Set new target temperature"""
@@ -337,9 +425,11 @@ class LoxoneRoomController(LoxoneEntity, ClimateEntity, ABC):
         return modes
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the unit of measurement used by the platform."""
-        return _temperature_unit_from_format(self.details.get("format"))
+        return temperature_unit_from_format(
+            self.details.get("format"), self.ms_temp_unit, self.hass
+        )
 
     # Dave: override system precision to report tenths-of-a-degree
     @property
@@ -354,13 +444,13 @@ class LoxoneRoomController(LoxoneEntity, ClimateEntity, ABC):
 
     @property
     def min_temp(self) -> float:
-        """Return the minimum temperature."""
-        return 7.0
+        """Return the minimum temperature (7 °C in the entity's unit)."""
+        return _celsius_to(7.0, self.temperature_unit)
 
     @property
     def max_temp(self) -> float:
-        """Return the maximum temperature."""
-        return 35.0
+        """Return the maximum temperature (35 °C in the entity's unit)."""
+        return _celsius_to(35.0, self.temperature_unit)
 
     def set_hvac_mode(self, hvac_mode: str):
         """Set new target hvac mode.
@@ -389,10 +479,25 @@ class LoxoneRoomController(LoxoneEntity, ClimateEntity, ABC):
         self.schedule_update_ha_state()
 
 
-class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
+class LoxoneRoomControllerV2(RoomControllerActionsMixin, LoxoneEntity, ClimateEntity, ABC):
     """Loxone room controller V2 with demand tracking and dynamic capabilities."""
 
+    # msInfo.tempUnit, used when the format string has no unit.
+    ms_temp_unit: int | None = None
+
     _attr_translation_key = "room_controller_v2"
+    _setpoint_mode = DEFAULT_IRC_SETPOINT_MODE
+    _override_hours = DEFAULT_IRC_OVERRIDE_HOURS
+
+    @property
+    def min_temp(self) -> float:
+        """Return the minimum temperature (5 °C in the entity's unit)."""
+        return _celsius_to(5.0, self.temperature_unit)
+
+    @property
+    def max_temp(self) -> float:
+        """Return the maximum temperature (40 °C in the entity's unit)."""
+        return _celsius_to(40.0, self.temperature_unit)
 
     def __init__(self, **kwargs):
         super().__init__(**kwargs)
@@ -408,6 +513,8 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         # None until a ClimateController reports demand for this room; many
         # setups have no ClimateController visible to the HA user at all.
         self._demand = None
+        self._setpoint_mode = kwargs.get(CONF_IRC_SETPOINT_MODE, DEFAULT_IRC_SETPOINT_MODE)
+        self._override_hours = kwargs.get(CONF_IRC_OVERRIDE_HOURS, DEFAULT_IRC_OVERRIDE_HOURS)
 
         # Copy mode list to avoid mutating shared kwargs data
         self._modeList = list(kwargs["details"]["timerModes"])
@@ -419,13 +526,6 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         cool_possible = possible_capabilities & 2
         self._range_possible = bool(heat_possible and cool_possible)
 
-        # Dave: handle hardcoded mode ID in our own system config.
-        if 3 in {mode["id"] for mode in self._modeList}:
-            error_msg = "Mode ID 3 is reserved for 'Fixed Setpoint' and should not be in the API."
-            _LOGGER.critical(error_msg)
-            raise RuntimeError(error_msg)
-        self._modeList.append({"id": 3, "name": "Fixed Setpoint", "description": "Fixed Setpoint Mode"})
-
         self._attr_device_info = get_or_create_device(
             self.unique_id, self.name, self.type, self.room
         )
@@ -435,6 +535,11 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         await super().async_added_to_hass()
         unsub = self.hass.bus.async_listen(CLIMATE_EVENT, self.climate_handler)
         self.async_on_remove(unsub)
+        # The ClimateController fires only on change, so an event sent before
+        # this listener existed is lost: pick up the last known demand.
+        known = self.hass.data.get(CLIMATE_DEMAND_KEY, {}).get(self.uuidAction)
+        if known is not None:
+            self._demand = known
 
     @property
     def supported_features(self) -> ClimateEntityFeature:
@@ -461,8 +566,10 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
     def climate_handler(self, event):
         """Handle climate demand events from ClimateController."""
         if event.data.get("uuid") == self.uuidAction:
-            self._demand = event.data.get("value", 0)
-            self.schedule_update_ha_state()
+            demand = event.data.get("value", 0)
+            if demand != getattr(self, "_demand", None):
+                self._demand = demand
+                self.schedule_update_ha_state()
 
     def get_mode_from_id(self, mode_id):
         for mode in self._modeList:
@@ -491,6 +598,11 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
             return default
         return self._state_attr_values.get(uuid, default)
 
+    def _override_until_local(self) -> str | None:
+        """Return the end of a running override timer in local time, or None."""
+        end = override_end_from_entries(self.get_state_value("overrideEntries"))
+        return dt_util.as_local(end).isoformat() if end else None
+
     @property
     def extra_state_attributes(self):
         """Return device specific state attributes."""
@@ -500,6 +612,7 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         attrs = {
             **self._attr_extra_state_attributes,
             "is_overridden": self.is_overridden,
+            "override_until": self._override_until_local(),
             "demand": self._demand,
             "operating_mode": self.get_state_value("operatingMode"),
             "active_mode": self.get_state_value("activeMode"),
@@ -520,6 +633,21 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         co2_target = self._positive_value("co2Target", 10000)
         if co2_target is not None:
             attrs["co2_target"] = co2_target
+        # The controller's temperature settings, read only. The offsets are
+        # relative to the comfort temperatures (economy mode).
+        for attribute, state in (
+            ("comfort_temperature", "comfortTemperature"),
+            ("comfort_temperature_cool", "comfortTemperatureCool"),
+            ("absent_min_offset", "absentMinOffset"),
+            ("absent_max_offset", "absentMaxOffset"),
+            ("frost_protect_temperature", "frostProtectTemperature"),
+            ("heat_protect_temperature", "heatProtectTemperature"),
+        ):
+            # Missing on some firmware, e.g. comfortTemperatureCool before 12.1.
+            try:
+                attrs[attribute] = float(self.get_state_value(state))
+            except (TypeError, ValueError):
+                pass
         return attrs
 
     def _positive_value(self, name, maximum):
@@ -540,24 +668,20 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         reason = self.get_state_value("overrideReason", 0)
         return reason > 0 and reason not in IRC_V2_PREPARE_REASONS
 
-    # Dave: return current humidity for IRoomControllerV2
-    @property
-    def current_humidity(self):
-        """Return the current humidity."""
-        return self.get_state_value("humidityActual")
-
     @property
     def active_mode(self) -> ActiveMode:
         return self.active_state.mode
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the unit of measurement used by the platform."""
         # The Loxone Config app allows the designer to set an arbitrary
         # format string for the room controller's input temperature sensor.
-        # We assume that the format string contains the unit of temperature,
-        # and default to Celsius if not.
-        return _temperature_unit_from_format(self.details.get("format"))
+        # We assume that the format string contains the unit of temperature;
+        # if not, the Miniserver's msInfo.tempUnit is used.
+        return temperature_unit_from_format(
+            self.details.get("format"), self.ms_temp_unit, self.hass
+        )
 
     # Dave: override system precision to report tenths-of-a-degree
     @property
@@ -566,7 +690,7 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         return PRECISION_TENTHS
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the current temperature."""
         return self.get_state_value("tempActual")
 
@@ -575,11 +699,55 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         """Return the current humidity (state humidityActual)."""
         return self._positive_value("humidityActual", 100)
 
+    # Compatibility aliases for Home Assistant < 2026.11, which has no native_* API.
+    # HA 2026.11+ ignores these when native_* is present, so no deprecation warning.
+    # Remove them once the minimum supported HA version is 2026.11 or newer
+    # (see the supported-version statement in README.md).
+    @property
+    def temperature_unit(self):
+        return self.native_temperature_unit
+
+    @property
+    def current_temperature(self):
+        return self.native_current_temperature
+
+    @property
+    def target_temperature(self):
+        return self.native_target_temperature
+
+    @property
+    def target_temperature_high(self):
+        return self.native_target_temperature_high
+
+    @property
+    def target_temperature_low(self):
+        return self.native_target_temperature_low
+
     def set_temperature(self, **kwargs):
         """Set new target temperature."""
         op_mode = self.operating_mode
         active_mode = self.active_mode
         is_fixed = active_mode in (ActiveMode.FIXED_DYNAMIC, ActiveMode.FIXED)
+
+        if (
+            self._setpoint_mode == IRC_SETPOINT_MANUAL_OVERRIDE
+            and "temperature" in kwargs
+            and op_mode in AUTO_OPERATING_MODES
+            and not is_fixed
+        ):
+            # Option "manual override": start (or replace) the manual
+            # override timer with the requested temperature, as the
+            # Loxone app's fixed temperature and voice bridges do. Also
+            # used while such an override is already running (activeMode
+            # 3 in an automatic operating mode), so a new temperature
+            # replaces it instead of changing the manual temperature
+            # parameter.
+            self.hass.bus.fire(
+                SENDDOMAIN,
+                dict(uuid=self.uuidAction, value=self._manual_override_command(kwargs["temperature"])),
+            )
+            self.schedule_update_ha_state()
+            return
 
         if is_fixed or active_mode == ActiveMode.MANUAL or op_mode in (OperatingMode.MANUAL_COOL, OperatingMode.MANUAL_HEAT) or (op_mode is OperatingMode.MANUAL_HEAT_COOL and not self._range_possible):
             # Manual mode — set manual temperature directly
@@ -670,6 +838,64 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
 
         self.schedule_update_ha_state()
 
+    def set_temporary_temperature(
+        self, temperature: float, duration: timedelta | None = None
+    ) -> None:
+        """Hold ``temperature`` for ``duration``, then return to the schedule.
+
+        Starts (or replaces) the Loxone manual override timer, as the Loxone
+        app's fixed temperature does. When the timer ends, the Miniserver
+        itself returns the controller to the mode its schedule asks for, so
+        nothing has to run in Home Assistant at that time and a restart of
+        Home Assistant does not leave the room stuck at the fixed value.
+        Without ``duration`` the configured override length is used.
+
+        The override timer only exists in the automatic operating modes; in
+        a manual mode or with the controller off there is no schedule to
+        return to, so the call is rejected.
+        """
+        if self.operating_mode not in AUTO_OPERATING_MODES:
+            raise ServiceValidationError(
+                f"{self.entity_id} is not in an automatic operating mode; a "
+                "temporary temperature needs a schedule to return to"
+            )
+        if not self.min_temp <= temperature <= self.max_temp:
+            raise ServiceValidationError(
+                f"Temperature {temperature} is outside {self.min_temp}-{self.max_temp}"
+            )
+        if duration is not None and duration < MIN_OVERRIDE_DURATION:
+            raise ServiceValidationError("Duration must be at least one minute")
+        if duration is not None and duration > MAX_OVERRIDE_DURATION:
+            raise ServiceValidationError("Duration must be at most 24 hours")
+        hours = duration.total_seconds() / 3600 if duration is not None else None
+        self.hass.bus.fire(
+            SENDDOMAIN,
+            dict(
+                uuid=self.uuidAction,
+                value=self._manual_override_command(temperature, hours),
+            ),
+        )
+        self.schedule_update_ha_state()
+
+    def _manual_override_command(self, temperature, hours: float | None = None) -> str:
+        """Return the command that starts a manual override at ``temperature``.
+
+        ``override/3/{until}/{temp}`` with ``until`` the end of the override
+        in seconds since 2009. The Miniserver ignores the override without an
+        end time, so one is always sent (``hours`` if given, else the
+        configured length, at least 0.5 h).
+
+        ``until`` is counted from 2009-01-01 00:00 UTC, so it is computed from
+        UTC and not from the local time. Checked on a Miniserver in
+        Europe/Berlin (UTC+1): a local-time ``until`` ended the override one
+        hour late, while the Miniserver's own clock was correct.
+        """
+        if hours is None:
+            hours = float(self._override_hours or DEFAULT_IRC_OVERRIDE_HOURS)
+        end = dt_util.utcnow().replace(tzinfo=None) + timedelta(hours=hours)
+        until = int((end - LOXONE_EPOCH).total_seconds())
+        return f"override/{IRC_OVERRIDE_MANUAL_MODE_ID}/{until}/{temperature}"
+
     def _send_building_protect_temperature(self, command: str, state_name: str, new_temp) -> None:
         """Set a building protection temperature with an undocumented command.
 
@@ -708,14 +934,21 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         return round(current_offset + temperature - current_target, 2)
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
 
         mode = self.operating_mode
         active = self.active_state
         if active.mode is ActiveMode.FIXED_DYNAMIC:
             return active.value
-        if mode not in (OperatingMode.AUTO_HEAT_COOL, OperatingMode.MANUAL_HEAT_COOL):
+        # Heating-only (or cooling-only) controllers report operating mode
+        # 0/3 "heating and cooling" as well, but have no range: their
+        # single target is tempTarget. Without this the target was unknown
+        # (``temperature: null``) in every automatic mode.
+        if (
+            mode not in (OperatingMode.AUTO_HEAT_COOL, OperatingMode.MANUAL_HEAT_COOL)
+            or not self._range_possible
+        ):
             return self.get_state_value("tempTarget")
         if active.mode is ActiveMode.MANUAL:
             return self.get_state_value("tempTarget")
@@ -725,24 +958,8 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         """Return the supported step of target temperature."""
         return 0.5
 
-    # Dave: limits are defined in Celsius and converted on every read so they
-    # always match temperature_unit (otherwise HA clamps °F setpoints to 40).
     @property
-    def min_temp(self) -> float:
-        """Return the minimum temperature."""
-        return TemperatureConverter.convert(
-            5, UnitOfTemperature.CELSIUS, self.temperature_unit
-        )
-
-    @property
-    def max_temp(self) -> float:
-        """Return the maximum temperature."""
-        return TemperatureConverter.convert(
-            40, UnitOfTemperature.CELSIUS, self.temperature_unit
-        )
-
-    @property
-    def target_temperature_high(self) -> float | None:
+    def native_target_temperature_high(self) -> float | None:
         """Return the highbound target temperature we try to reach."""
 
         mode = self.operating_mode
@@ -766,7 +983,7 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         return None
 
     @property
-    def target_temperature_low(self) -> float | None:
+    def native_target_temperature_low(self) -> float | None:
         """Return the lowbound target temperature we try to reach."""
 
         mode = self.operating_mode
@@ -826,7 +1043,7 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         # Heat/cool: heating below the middle of the comfort range, cooling
         # above it. Without a range, compare against the single target.
         actual = self.get_state_value("tempActual")
-        low, high = self.target_temperature_low, self.target_temperature_high
+        low, high = self.native_target_temperature_low, self.native_target_temperature_high
         reference = (low + high) / 2 if low is not None and high is not None else self.get_state_value("tempTarget")
         if actual is None or reference is None:
             return HVACAction.HEATING
@@ -888,7 +1105,11 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         """Return the current preset mode."""
         if self.get_state_value("openWindow"):
             return PRESET_PAUSED_WINDOW
-        return self.get_mode_from_id(self.active_mode.value)
+        name = self.get_mode_from_id(self.active_mode.value)
+        # Dave: timerModes has no name for a held temperature (set_fixed_setpoint).
+        if name is None and self.active_mode in FIXED_SETPOINT_MODES:
+            return PRESET_FIXED_SETPOINT
+        return name
 
     @property
     def preset_modes(self):
@@ -901,6 +1122,10 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
         # Include the paused indicator when window is open
         if self.get_state_value("openWindow"):
             modes.append(PRESET_PAUSED_WINDOW)
+        # Dave: listed only while active. Informational: selecting it sends
+        # nothing, use the loxone.set_fixed_setpoint action instead.
+        if self.preset_mode == PRESET_FIXED_SETPOINT and PRESET_FIXED_SETPOINT not in modes:
+            modes.append(PRESET_FIXED_SETPOINT)
         return modes
 
     def set_preset_mode(self, preset_mode: str):
@@ -929,6 +1154,9 @@ class LoxoneRoomControllerV2(LoxoneEntity, ClimateEntity, ABC):
 # ------------------ AC CONTROL --------------------------------------------------------
 class LoxoneAcControl(LoxoneEntity, ClimateEntity, ABC):
     """Representation of a ACControl Loxone device."""
+
+    # msInfo.tempUnit, used when the format string has no unit.
+    ms_temp_unit: int | None = None
 
     _attr_supported_features = (
         ClimateEntityFeature.TARGET_TEMPERATURE
@@ -981,9 +1209,25 @@ class LoxoneAcControl(LoxoneEntity, ClimateEntity, ABC):
         }
 
     @property
-    def current_temperature(self):
+    def native_current_temperature(self):
         """Return the current temperature."""
         return self.get_state_value("temperature")
+
+    # Compatibility aliases for Home Assistant < 2026.11, which has no native_* API.
+    # HA 2026.11+ ignores these when native_* is present, so no deprecation warning.
+    # Remove them once the minimum supported HA version is 2026.11 or newer
+    # (see the supported-version statement in README.md).
+    @property
+    def temperature_unit(self):
+        return self.native_temperature_unit
+
+    @property
+    def current_temperature(self):
+        return self.native_current_temperature
+
+    @property
+    def target_temperature(self):
+        return self.native_target_temperature
 
     def set_temperature(self, **kwargs):
         """Set new target temperature"""
@@ -1063,11 +1307,13 @@ class LoxoneAcControl(LoxoneEntity, ClimateEntity, ABC):
         ]
 
     @property
-    def temperature_unit(self) -> str:
+    def native_temperature_unit(self) -> str:
         """Return the unit of measurement used by the platform."""
         # Was ``format.find("°")``, an index that is truthy for "%.1f°F"
         # too, so Fahrenheit controls were reported as Celsius.
-        return _temperature_unit_from_format(self.details.get("format"))
+        return temperature_unit_from_format(
+            self.details.get("format"), self.ms_temp_unit, self.hass
+        )
 
     # Dave: override system precision to report tenths-of-a-degree
     @property
@@ -1076,7 +1322,7 @@ class LoxoneAcControl(LoxoneEntity, ClimateEntity, ABC):
         return PRECISION_TENTHS
 
     @property
-    def target_temperature(self) -> float | None:
+    def native_target_temperature(self) -> float | None:
         """Return the temperature we try to reach."""
 
         return self.get_state_value("targetTemperature")

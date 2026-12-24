@@ -15,11 +15,11 @@ import voluptuous as vol
 import websockets
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.const import (CONF_HOST, CONF_PASSWORD, CONF_PORT,
-                                 CONF_USERNAME, EVENT_COMPONENT_LOADED,
+                                 CONF_USERNAME,
                                  EVENT_HOMEASSISTANT_STARTED,
-                                 EVENT_HOMEASSISTANT_STOP, Platform)
-from homeassistant.core import HomeAssistant
-from homeassistant.exceptions import (ConfigEntryAuthFailed,
+                                 EVENT_HOMEASSISTANT_STOP)
+from homeassistant.core import HomeAssistant, SupportsResponse
+from homeassistant.exceptions import (ConfigEntryAuthFailed, ConfigEntryError,
                                       ConfigEntryNotReady, HomeAssistantError)
 from homeassistant.helpers import area_registry as ar
 from homeassistant.helpers import config_validation as cv
@@ -30,22 +30,32 @@ from homeassistant.helpers.dispatcher import (async_dispatcher_connect,
 from homeassistant.helpers.entity import Entity
 from homeassistant.setup import async_setup_component
 
-from .const import (ATTR_AREA_CREATE, ATTR_CODE, ATTR_COMMAND, ATTR_DEVICE,
-                    ATTR_UUID, ATTR_VALUE,
+from .const import (ATTR_AREA_CREATE, ATTR_CODE, ATTR_DEVICE,
+                    ATTR_UUID, ATTR_VALUE, CONF_IRC_OVERRIDE_HOURS,
+                    CONF_IRC_SETPOINT_MODE,
                     CONF_LIGHTCONTROLLER_SUBCONTROLS_GEN, CONF_SCENE_GEN,
                     CONF_SCENE_GEN_DELAY, CONF_VERIFY_SSL, DEFAULT,
-                    DEFAULT_DELAY_SCENE, DEFAULT_PORT, DEFAULT_VERIFY_SSL,
-                    DOMAIN, DOMAIN_DEVICES, ERROR_VALUE, EVENT, LOXONE_PLATFORMS,
+                    DEFAULT_DELAY_SCENE, DEFAULT_IRC_OVERRIDE_HOURS,
+                    DEFAULT_IRC_SETPOINT_MODE, DEFAULT_PORT, DEFAULT_VERIFY_SSL,
+                    DOMAIN, EVENT, LOXONE_PLATFORMS,
                     SECUREDSENDDOMAIN, SENDDOMAIN, SERVICE_REFRESH_TOKEN, cfmt)
-from .coordinator import LoxoneCoordinator
-from .helpers import get_miniserver_type
-from .miniserver import MiniServer, get_miniserver_from_hass
-from pyloxone_api.connection import LoxoneConnection
+from .coordinator import (LoxoneCoordinator, clear_stored_token,
+                          is_user_blocked, is_user_disabled,
+                          user_block_retry_delay)
+from .issues import (create_public_key_issue, create_remote_connect_issue,
+                     delete_all_issues, delete_public_key_issue,
+                     delete_remote_connect_issue, update_https_issues)
+from .helpers import is_placeholder_value_table
+from .miniserver import get_miniserver_from_hass
 from pyloxone_api.exceptions import (LoxoneAuthEscalatedError,
+                                      LoxoneCommandError,
                                       LoxoneConnectionClosedOk,
-                                      LoxoneConnectionError, LoxoneException,
+                                      LoxoneConnectionError,
                                       LoxoneOutOfServiceException,
+                                      LoxonePublicKeyMismatchError,
+                                      LoxoneRemoteConnectDeniedError,
                                       LoxoneServiceUnAvailableError,
+                                      LoxoneTimeOutError,
                                       LoxoneTokenError,
                                       LoxoneUnauthorisedError)
 
@@ -81,8 +91,6 @@ _UNDEF: dict = {}
 # from an error ``run()`` does not retry itself.
 UNEXPECTED_FAILURE_RELOAD_DELAY = 30
 
-# TODO: get version and check for updates https://update.loxone.com/updatecheck.xml?serial=xxxxxxxxx
-
 
 async def _async_handle_refresh_token(hass: HomeAssistant, call) -> None:
     """Refresh the token for exactly the selected Loxone entry."""
@@ -111,6 +119,21 @@ async def _async_handle_refresh_token(hass: HomeAssistant, call) -> None:
 def connection_state_signal(entry_id: str) -> str:
     """Dispatcher signal sent when the entry's connection goes up or down."""
     return f"{DOMAIN}_connection_state_{entry_id}"
+
+
+# Consecutive 4003 blocks per entry (entry_id -> count). Kept in hass.data
+# outside DOMAIN: every retry reloads the entry, which builds a new
+# coordinator, so a counter on the coordinator would be lost.
+USER_BLOCK_ATTEMPTS_KEY = f"{DOMAIN}_user_block_attempts"
+
+
+def _user_block_attempts(hass: HomeAssistant) -> dict[str, int]:
+    return hass.data.setdefault(USER_BLOCK_ATTEMPTS_KEY, {})
+
+
+def intercom_state_signal(entry_id: str) -> str:
+    """Dispatcher signal carrying Intercom Gen 2 state values of one entry."""
+    return f"{DOMAIN}_intercom_state_{entry_id}"
 
 
 def _async_listen_once_until_unload(
@@ -206,6 +229,30 @@ async def _async_handle_secured_websocket_command(
     await coordinator.api.send_secured_websocket_command(entity_uuid, value, code)
 
 
+async def _async_handle_get_control_history(hass: HomeAssistant, call) -> dict:
+    """Return the activity log the Miniserver keeps for a control."""
+    coordinator, uuid = _resolve_command_target(hass, call)
+    entity_id = call.data.get(ATTR_DEVICE)
+    if entity_id is not None:
+        # An entity with several aspects (wallbox, load manager, ...) has the
+        # unique ID "<uuid>-<aspect>". Its state attribute "uuid" is the
+        # control's own. Without a state (disabled entity) the unique ID stays.
+        state = hass.states.get(entity_id)
+        uuid = (state.attributes.get("uuid") if state else None) or uuid
+    try:
+        entries = await coordinator.api.get_control_history(uuid)
+    except (
+        LoxoneCommandError,
+        LoxoneConnectionError,
+        LoxoneTimeOutError,
+        ValueError,
+    ) as err:
+        raise HomeAssistantError(
+            f"Could not get the activity log of '{uuid}': {err}"
+        ) from err
+    return {"entries": entries}
+
+
 async def _async_sync_areas_with_loxone(hass: HomeAssistant, data={}) -> None:
     create_areas = data.get(ATTR_AREA_CREATE, DEFAULT)
     if create_areas not in [True, False]:
@@ -215,6 +262,10 @@ async def _async_sync_areas_with_loxone(hass: HomeAssistant, data={}) -> None:
     ar_registry = ar.async_get(hass)
     for id, entry in er_registry.entities.items():
         if entry.platform == DOMAIN:
+            # Entities without an own name represent their device and location;
+            # HA does not support an entity-level area for them.
+            if entry.has_entity_name and not (entry.name or entry.original_name):
+                continue
             state = hass.states.get(entry.entity_id)
             if hasattr(state, "attributes") and "room" in state.attributes:
                 area = ar_registry.async_get_area_by_name(state.attributes["room"])
@@ -253,7 +304,13 @@ async def async_remove_entry(hass, config_entry) -> None:
     simply expires on the Miniserver. A kill is attempted while the
     connection is still open (e.g. a removal triggered from a
     config-flow retry while the entry is loaded).
+
+    Also removes the entry's repair issues.
     """
+    try:
+        delete_all_issues(hass, config_entry)
+    except Exception as err:  # noqa: BLE001 - cleanup must not block the removal
+        _LOGGER.warning("Removing the repair issues failed: %s", err)
     coordinator = None
     for co in getattr(hass.data.get(DOMAIN, {}), "values", lambda: [])():
         if (
@@ -357,6 +414,13 @@ async def async_setup(hass, config):
     ):
         if not hass.services.has_service(DOMAIN, service):
             hass.services.async_register(DOMAIN, service, partial(handler, hass))
+    if not hass.services.has_service(DOMAIN, "get_control_history"):
+        hass.services.async_register(
+            DOMAIN,
+            "get_control_history",
+            partial(_async_handle_get_control_history, hass),
+            supports_response=SupportsResponse.ONLY,
+        )
 
     if DOMAIN in config:
         hass.async_create_task(
@@ -388,6 +452,16 @@ async def async_migrate_entry(hass, config_entry):
         version = 4
         _LOGGER.info("Migration to version %s successful", 4)
 
+    if version == 4:
+        # A stored token replaces the password, but only a token the library
+        # accepts: it must carry the ``binding`` written by the token store.
+        # Tokens from before 0.12 have none and are ignored, so their entry
+        # keeps the password until the first login succeeds.
+        if config_entry.data.get("token") and config_entry.data.get("binding"):
+            options.pop(CONF_PASSWORD, None)
+        version = 5
+        _LOGGER.info("Migration to version %s successful", 5)
+
     if version != old_version:
         hass.config_entries.async_update_entry(
             config_entry, options=options, version=version
@@ -408,10 +482,20 @@ async def async_set_options(hass, config_entry):
         CONF_LIGHTCONTROLLER_SUBCONTROLS_GEN: options_in.pop(
             CONF_LIGHTCONTROLLER_SUBCONTROLS_GEN, ""
         ),
+        CONF_IRC_SETPOINT_MODE: options_in.pop(
+            CONF_IRC_SETPOINT_MODE, DEFAULT_IRC_SETPOINT_MODE
+        ),
+        CONF_IRC_OVERRIDE_HOURS: options_in.pop(
+            CONF_IRC_OVERRIDE_HOURS, DEFAULT_IRC_OVERRIDE_HOURS
+        ),
     }
     hass.config_entries.async_update_entry(
         config_entry, data=config_entry.data, options=options
     )
+
+
+def _without_password(options) -> dict:
+    return {k: v for k, v in options.items() if k != CONF_PASSWORD}
 
 
 def _reload_on_options_change(config_entry: ConfigEntry):
@@ -423,10 +507,12 @@ def _reload_on_options_change(config_entry: ConfigEntry):
     written to ``data``), so only an options change triggers the reload.
     (``options_flow_reloads`` would do this too, but needs HA 2025.10.)
     """
-    options_at_setup = dict(config_entry.options)
+    options_at_setup = _without_password(config_entry.options)
 
     async def _listener(hass: HomeAssistant, entry: ConfigEntry) -> None:
-        if dict(entry.options) != options_at_setup:
+        # Dropping the password after the first login is not a change the
+        # user made; it must not restart the connection.
+        if _without_password(entry.options) != options_at_setup:
             _LOGGER.info("Loxone options changed; reloading %s", entry.title)
             hass.config_entries.async_schedule_reload(entry.entry_id)
 
@@ -472,6 +558,15 @@ async def async_setup_entry(hass, config_entry):
     if not config_entry.options:
         await async_set_options(hass, config_entry)
 
+    # Without a stored token the password is the only way to log in, and
+    # it is not kept after the first login. Ask for it again.
+    if not config_entry.data.get("token") and not config_entry.options.get(
+        CONF_PASSWORD
+    ):
+        raise ConfigEntryAuthFailed(
+            "No stored Loxone token and no password; enter the credentials again"
+        )
+
     coordinator = LoxoneCoordinator(hass, config_entry)
     host = config_entry.options.get(CONF_HOST)
 
@@ -483,6 +578,29 @@ async def async_setup_entry(hass, config_entry):
 
     try:
         await coordinator.async_config_entry_first_refresh()
+    except LoxoneRemoteConnectDeniedError as err:
+        if coordinator.api is not None:
+            await coordinator.api.close()
+        # Final: asking the cloud again gets the same answer.
+        _LOGGER.error(
+            "Loxone Remote Connect refused the address of %s: %s", host, err
+        )
+        create_remote_connect_issue(hass, config_entry, err)
+        raise ConfigEntryError(f"Loxone Remote Connect refused: {err}") from err
+    except LoxonePublicKeyMismatchError as err:
+        if coordinator.api is not None:
+            await coordinator.api.close()
+        # Final: retrying would only hit the same key again. A repair
+        # issue lets the user accept the new key after checking it.
+        _LOGGER.error(
+            "Loxone Miniserver at %s presented a different public key than "
+            "the pinned one. Not connecting; see Settings > Repairs",
+            host,
+        )
+        create_public_key_issue(hass, config_entry, err)
+        raise ConfigEntryError(
+            "The Miniserver presented a different public key than the pinned one"
+        ) from err
     except LoxoneServiceUnAvailableError as err:
         _LOGGER.warning(
             "Loxone Miniserver at %s is unavailable (service restarting?). Will retry automatically",
@@ -490,14 +608,16 @@ async def async_setup_entry(hass, config_entry):
         )
         raise ConfigEntryNotReady from err
     except LoxoneUnauthorisedError as err:
-        await coordinator.api.close()
+        if coordinator.api is not None:
+            await coordinator.api.close()
         # HA starts a reauth flow: the user can enter new credentials
         # instead of deleting and re-adding the integration.
         raise ConfigEntryAuthFailed(
             "Loxone Miniserver rejected the username or password"
         ) from err
     except OSError as err:
-        await coordinator.api.close()
+        if coordinator.api is not None:
+            await coordinator.api.close()
         _LOGGER.warning(
             "Network error connecting to Loxone Miniserver at %s: %s. Will retry automatically",
             host,
@@ -510,7 +630,8 @@ async def async_setup_entry(hass, config_entry):
         TimeoutError,
         ConnectionError,
     ) as err:
-        await coordinator.api.close()
+        if coordinator.api is not None:
+            await coordinator.api.close()
         _LOGGER.warning(
             "Could not connect to Loxone Miniserver at %s: %s. Will retry automatically",
             host,
@@ -518,7 +639,8 @@ async def async_setup_entry(hass, config_entry):
         )
         raise ConfigEntryNotReady from err
     except Exception as err:
-        await coordinator.api.close()
+        if coordinator.api is not None:
+            await coordinator.api.close()
         _LOGGER.warning(
             "Unexpected error connecting to Loxone Miniserver at %s: %s. Will retry automatically",
             host,
@@ -530,6 +652,9 @@ async def async_setup_entry(hass, config_entry):
         "Successfully connected to Loxone Miniserver at %s",
         host,
     )
+    delete_remote_connect_issue(hass, config_entry)
+    delete_public_key_issue(hass, config_entry)
+    update_https_issues(hass, config_entry, coordinator.api)
 
     hass.data.setdefault(DOMAIN, {})[config_entry.entry_id] = coordinator
 
@@ -547,6 +672,14 @@ async def async_setup_entry(hass, config_entry):
             _LOGGER.warning("Could not update the Miniserver device: %s", err)
 
     _update_miniserver_device()
+
+    # One-time rename of unique IDs that moved to the "-" separator. Runs
+    # before the platforms add their entities so the registry keeps them.
+    from .intercom.device import intercom_devices
+    from .unique_id_migration import migrate_config_entry, move_ventilation_sensors
+
+    migrate_config_entry(hass, config_entry, [d.key for d in intercom_devices(coordinator, config_entry)])
+    move_ventilation_sensors(hass, config_entry, coordinator.miniserver.lox_config.json)
 
     # Config-entry platforms only. The extra ``async_load_platform``
     # per platform (with the ConfigEntry passed as ``hass_config``) ran
@@ -585,20 +718,41 @@ async def async_setup_entry(hass, config_entry):
                 exc_info=True,
             )
             # First we delete the invalid token then try to reload
-            hass.config_entries.async_update_entry(
-                config_entry,
-                data={
-                    "token": "",
-                    "hash_alg": "",
-                    "valid_until": "",
-                },
-            )
+            # Keeps the binding, the public key pin and the client uuid.
+            clear_stored_token(hass, config_entry)
             # Loxone-Integration neu laden
             _schedule_reload()
         except (
             LoxoneUnauthorisedError,
             LoxoneAuthEscalatedError,
         ) as e:
+            if is_user_disabled(e):
+                # 4006: the administrator disabled this user. Neither a
+                # new password nor a reload helps, so stop here (run()
+                # does not retry it either). The token is kept.
+                _LOGGER.error(
+                    "Loxone user is disabled in the Miniserver (close code "
+                    "4006). Enable the user there and reload the integration."
+                )
+                coordinator.connection_available = False
+                return
+            if is_user_blocked(e):
+                # Temporary block after failed logins (4003): the token and
+                # the password are still right. Keep them and try again
+                # after a delay that doubles with each consecutive block.
+                attempts = _user_block_attempts(hass)
+                attempt = attempts.get(config_entry.entry_id, 0)
+                attempts[config_entry.entry_id] = attempt + 1
+                delay = user_block_retry_delay(attempt)
+                _LOGGER.warning(
+                    "Loxone user is blocked after too many failed login "
+                    "attempts (close code 4003). Keeping the stored token; "
+                    "retry %d in %d seconds.",
+                    attempt + 1,
+                    delay,
+                )
+                _schedule_reload(delay)
+                return
             # Hard credential rejection (401/4003 in an auth response)
             # or a token refresh that failed TOKEN_REFRESH_MAX_FAILURES
             # times in a row. Both mean: the cached state is unusable —
@@ -611,15 +765,24 @@ async def async_setup_entry(hass, config_entry):
                 e,
                 exc_info=True,
             )
-            hass.config_entries.async_update_entry(
-                config_entry,
-                data={
-                    "token": "",
-                    "hash_alg": "",
-                    "valid_until": "",
-                },
-            )
+            # Keeps the binding, the public key pin and the client uuid.
+            clear_stored_token(hass, config_entry)
             _schedule_reload()
+        except LoxoneRemoteConnectDeniedError as e:
+            # Final (run() does not retry it): no reload loop.
+            _LOGGER.error("Loxone Remote Connect refused the address: %s", e)
+            coordinator.connection_available = False
+            create_remote_connect_issue(hass, config_entry, e)
+        except LoxonePublicKeyMismatchError as e:
+            # Final (run() does not retry it): no reload loop, the user
+            # decides in Settings > Repairs.
+            _LOGGER.error(
+                "Loxone Miniserver presented a different public key than the "
+                "pinned one (%s). Connection stopped; see Settings > Repairs",
+                e,
+            )
+            coordinator.connection_available = False
+            create_public_key_issue(hass, config_entry, e)
         except LoxoneOutOfServiceException as e:
             _LOGGER.warning(
                 "Loxone out of service (%s). Reloading Loxone integration.",
@@ -666,12 +829,30 @@ async def async_setup_entry(hass, config_entry):
             )
             _schedule_reload(UNEXPECTED_FAILURE_RELOAD_DELAY)
 
+    text_uuids: set[str] = set()
+
     async def message_callback(message):
         """Fire message on HomeAssistant Bus."""
         # Lazy %-args — this runs for every Miniserver event, so the dict
         # must not be stringified unless DEBUG is enabled. G004 already
         # bans the f-string variant; do not "simplify" it back.
         _LOGGER.debug("%s", message)
+        # #613: after a program start the Miniserver sends value tables
+        # that are all 0.0, text states included. Drop them, the entities
+        # keep their last real value.
+        if is_placeholder_value_table(message, text_uuids):
+            _LOGGER.warning(
+                "Ignoring a Miniserver value table with %d placeholder zeros "
+                "(e.g. %s)", len(message), next(iter(message)),
+            )
+            return
+        # #466: Intercom Gen 2 entities follow their states per config
+        # entry. Without an IntercomV2 control this is one empty check.
+        intercom_states = coordinator.update_intercom_states(message)
+        if intercom_states:
+            async_dispatcher_send(
+                hass, intercom_state_signal(config_entry.entry_id), intercom_states
+            )
         hass.bus.async_fire(EVENT, message)
 
     async def loxone_discovered(event):
@@ -846,11 +1027,19 @@ async def async_setup_entry(hass, config_entry):
         the change would only be written with the next value update.
         """
         coordinator.connection_available = state == "connected"
+        if state == "connected":
+            # Authenticated, so the user is not blocked (any more).
+            _user_block_attempts(hass).pop(config_entry.entry_id, None)
+        if not coordinator.connection_available:
+            # Never show Intercom values of a session that is gone.
+            coordinator.intercom_state_values.clear()
         _LOGGER.debug("Loxone connection state: %s", state)
         # A reconnect re-reads the structure file, e.g. after the Miniserver
         # rebooted into a new firmware: let the device follow.
         if state == "connected" and coordinator.refresh_miniserver():
             _update_miniserver_device()
+        if state == "connected":
+            update_https_issues(hass, config_entry, coordinator.api)
         # Every loaded LoxoneEntity of this entry rewrites its state (see
         # ``LoxoneEntity.async_added_to_hass``). Previously one
         # ``async_update_entity`` task was created per registry entry -

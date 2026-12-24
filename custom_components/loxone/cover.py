@@ -20,12 +20,14 @@ from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
-from . import LoxoneEntity
+from homeassistant.const import Platform
 from .const import (SENDDOMAIN, SERVICE_DISABLE_SUN_AUTOMATION,
                     SERVICE_ENABLE_SUN_AUTOMATION, SERVICE_QUICK_SHADE,
-                    SUPPORT_QUICK_SHADE, SUPPORT_SUN_AUTOMATION)
-from .helpers import (add_room_and_cat_to_value_values, get_all,
-                      get_or_create_device, map_range)
+                    SERVICE_WINDOW_SLIGHTLY_OPEN, SUPPORT_QUICK_SHADE,
+                    SUPPORT_SLIGHTLY_OPEN, SUPPORT_SUN_AUTOMATION)
+from .controls import SetupContext, build_control_entities
+from .controls.base import ControlEntity
+from .helpers import map_range
 from .miniserver import get_miniserver_from_hass
 
 _LOGGER = logging.getLogger(__name__)
@@ -53,23 +55,6 @@ async def async_setup_entry(
     loxconfig = miniserver.lox_config.json
     entities = []
 
-    for cover in get_all(loxconfig, ["Jalousie", "Gate", "Window"]):
-        cover = add_room_and_cat_to_value_values(loxconfig, cover)
-        cover.update(
-            {
-                "hass": hass,
-            }
-        )
-        if cover["type"] == "Gate":
-            new_gate = LoxoneGate(**cover)
-            entities.append(new_gate)
-        elif cover["type"] == "Window":
-            new_window = LoxoneWindow(**cover)
-            entities.append(new_window)
-        else:
-            new_jalousie = LoxoneJalousie(**cover)
-            entities.append(new_jalousie)
-
     @callback
     def async_add_covers(_):
         async_add_entities(_)
@@ -77,6 +62,12 @@ async def async_setup_entry(
     miniserver.listeners.append(
         async_dispatcher_connect(
             hass, miniserver.async_signal_new_device(NEW_COVERS), async_add_entities
+        )
+    )
+    entities.extend(
+        build_control_entities(
+            Platform.COVER,
+            SetupContext(hass, config_entry, miniserver, loxconfig, async_add_entities),
         )
     )
     async_add_entities(entities)
@@ -98,22 +89,28 @@ async def async_setup_entry(
         "quick_shade",
     )
 
+    # Only Window entities advertise SUPPORT_SLIGHTLY_OPEN, so the service
+    # rejects Gates and Jalousies instead of failing on a missing method.
+    platform.async_register_entity_service(
+        SERVICE_WINDOW_SLIGHTLY_OPEN,
+        {},
+        "slightly_open",
+        [SUPPORT_SLIGHTLY_OPEN],
+    )
 
-class LoxoneGate(LoxoneEntity, CoverEntity):
+
+class LoxoneGate(ControlEntity, CoverEntity):
     """Loxone Gate"""
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.hass = kwargs["hass"]
-        self._position_uuid = kwargs["states"].get("position")
-        self._state_uuid = kwargs["states"].get("active")
+    def __init__(self, control: dict, hass: HomeAssistant):
+        super().__init__(control)
+        self.hass = hass
+        self.states = control.get("states") or {}
+        self._position_uuid = self.states.get("position")
+        self._state_uuid = self.states.get("active")
         self._position = None
         self._is_opening = False
         self._is_closing = False
-        self.type = "Gate"
-        self._attr_device_info = get_or_create_device(
-            self.unique_id, self.name, self.type, self.room
-        )
 
         if self._position is None:
             self._closed = True
@@ -227,36 +224,64 @@ class LoxoneGate(LoxoneEntity, CoverEntity):
         }
 
 
-class LoxoneWindow(LoxoneEntity, CoverEntity):
+# Structure File, Window, state "type" (since Miniserver 15.3):
+# window type for the visualisation.
+WINDOW_TYPES = {
+    0: "tilt_top",
+    1: "tilt_bottom",
+    2: "tilt_left",
+    3: "tilt_right",
+    4: "sliding_left",
+    5: "sliding_right",
+}
+
+
+def _window_type(raw: object) -> str | None:
+    """Map a raw Loxone window type (state or details.type) to its name."""
+    try:
+        return WINDOW_TYPES.get(int(float(raw)))
+    except (TypeError, ValueError):
+        return None
+
+
+class LoxoneWindow(ControlEntity, CoverEntity):
     # pylint: disable=no-self-use
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.hass = kwargs["hass"]
+    def __init__(self, control: dict, hass: HomeAssistant):
+        super().__init__(control)
+        self.hass = hass
+        self.states = control.get("states") or {}
         self._position = None
         self._target_position = None
-        self._closed = True
+        # Unknown until the first position event arrives.
+        self._closed = None
         self._direction = 0
-
-        self.type = "Window"
-        self._attr_device_info = get_or_create_device(
-            self.unique_id, self.name, self.type, self.room
-        )
+        self._locked_reason = None
+        # Real structures often carry the type only in details.type, without
+        # the "type" state; the state (when present) overrides it.
+        self._window_type = _window_type((getattr(self, "details", None) or {}).get("type"))
 
     async def event_handler(self, e):
         position_uuid = self.states.get("position")
         direction_uuid = self.states.get("direction")
         # Optional since Miniserver 11.3 - pre-11.3 structures omit it:
         target_uuid = self.states.get("targetPosition")
+        # Text state: name of the input connected to "WP" while blocked.
+        locked_uuid = self.states.get("lockedReason")
+        # Optional since Miniserver 15.3:
+        type_uuid = self.states.get("type")
         if any(
             uuid and uuid in e.data
-            for uuid in (position_uuid, direction_uuid, target_uuid)
+            for uuid in (
+                position_uuid,
+                direction_uuid,
+                target_uuid,
+                locked_uuid,
+                type_uuid,
+            )
         ):
             if position_uuid and position_uuid in e.data:
                 self._position = float(e.data[position_uuid]) * 100.0
-                if self._position == 0:
-                    self._closed = True
-                else:
-                    self._closed = False
+                self._closed = self._position == 0
 
             if direction_uuid and direction_uuid in e.data:
                 self._direction = e.data[direction_uuid]
@@ -264,8 +289,31 @@ class LoxoneWindow(LoxoneEntity, CoverEntity):
             if target_uuid and target_uuid in e.data:
                 target_position_loxone = float(e.data[target_uuid]) * 100.0
                 self._target_position = target_position_loxone
-                
+
+            if locked_uuid and locked_uuid in e.data:
+                reason = e.data[locked_uuid]
+                self._locked_reason = str(reason) if reason else None
+
+            if type_uuid and type_uuid in e.data:
+                self._window_type = _window_type(e.data[type_uuid])
+
             self.schedule_update_ha_state()
+
+    @property
+    def supported_features(self):
+        """Flag supported features.
+
+        Spec (Structure File, Window): fullopen, fullclose, moveToPosition
+        and slightlyOpen are unversioned; stop exists since 11.3 and has a
+        fallback for older structures (see stop_cover).
+        """
+        return (
+            CoverEntityFeature.OPEN
+            | CoverEntityFeature.CLOSE
+            | CoverEntityFeature.STOP
+            | CoverEntityFeature.SET_POSITION
+            | SUPPORT_SLIGHTLY_OPEN
+        )
 
     @property
     def current_cover_position(self):
@@ -280,6 +328,16 @@ class LoxoneWindow(LoxoneEntity, CoverEntity):
         return self._target_position
 
     @property
+    def locked_reason(self):
+        """Why the window is blocked (input on "WP"), None if not blocked."""
+        return self._locked_reason
+
+    @property
+    def window_type(self):
+        """Window type for the visualisation (MS >= 15.3), None if unknown."""
+        return self._window_type
+
+    @property
     def extra_state_attributes(self):
         """
         Return device specific state attributes.
@@ -289,6 +347,9 @@ class LoxoneWindow(LoxoneEntity, CoverEntity):
             **self._attr_extra_state_attributes,
             "device_type": self.type,
             "target_position": self.target_position,
+            "locked": self._locked_reason is not None,
+            "locked_reason": self._locked_reason,
+            "window_type": self._window_type,
         }
         return device_att
 
@@ -353,14 +414,19 @@ class LoxoneWindow(LoxoneEntity, CoverEntity):
             dict(uuid=self.uuidAction, value="moveToPosition/{}".format(position)),
         )
 
+    def slightly_open(self, **kwargs: Any) -> None:
+        """Move the window to its partially open position (spec: slightlyOpen/)."""
+        self.hass.bus.fire(SENDDOMAIN, dict(uuid=self.uuidAction, value="slightlyOpen/"))
 
-class LoxoneJalousie(LoxoneEntity, CoverEntity):
+
+class LoxoneJalousie(ControlEntity, CoverEntity):
     """Loxone Jalousie"""
 
     # pylint: disable=no-self-use
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
-        self.hass = kwargs["hass"]
+    def __init__(self, control: dict, hass: HomeAssistant):
+        super().__init__(control)
+        self.hass = hass
+        self.states = control.get("states") or {}
 
         # Automatic (sun automation) states per the structure file spec:
         # "autoActive" and "infoText". The previously read "autoState" /
@@ -398,11 +464,6 @@ class LoxoneJalousie(LoxoneEntity, CoverEntity):
             self._closed = True
         else:
             self._closed = self.current_cover_position <= 0
-
-        self.type = "Jalousie"
-        self._attr_device_info = get_or_create_device(
-            self.unique_id, self.name, self.type, self.room
-        )
 
     @property
     def supported_features(self):

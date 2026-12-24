@@ -9,10 +9,76 @@ from homeassistant.helpers.aiohttp_client import async_get_clientsession
 from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 
 from .const import CONF_VERIFY_SSL, DEFAULT_VERIFY_SSL
+from .intercom.device import intercom_state_uuids
 from .miniserver import MiniServer
 from pyloxone_api.connection import LoxoneConnection, LoxoneException
 
 _LOGGER = logging.getLogger(__name__)
+
+# Sent as client info with the token request; shown in the Miniserver's
+# list of tokens.
+CLIENT_INFO = "Home Assistant"
+
+# Websocket close code the Miniserver sends right after opening the socket
+# while this user is blocked after too many failed logins. The block is
+# temporary: the stored token is still valid and must be kept.
+USER_BLOCKED_CLOSE_CODE = 4003
+# Websocket close code for a user that the Miniserver has disabled. Retrying
+# cannot succeed until an administrator enables the user again.
+USER_DISABLED_CLOSE_CODE = 4006
+# Seconds to wait before the first retry after a block. Attempts during the
+# block can extend it, so the delay doubles with every consecutive block up
+# to USER_BLOCK_RETRY_MAX_DELAY (10, 20, 40, then 60 min).
+USER_BLOCK_RETRY_DELAY = 600
+USER_BLOCK_RETRY_MAX_DELAY = 3600
+
+
+def user_block_retry_delay(attempt: int) -> int:
+    """Seconds to wait after the ``attempt``-th consecutive block (0-based)."""
+    return min(USER_BLOCK_RETRY_DELAY * 2 ** min(attempt, 16), USER_BLOCK_RETRY_MAX_DELAY)
+
+
+def _close_code(err: BaseException) -> int | None:
+    """Websocket close code behind ``err``, if the library raised it for one.
+
+    pyloxone-api raises ``LoxoneUnauthorisedError`` ``from`` the websocket
+    ``ConnectionClosed``, so the close code is read from the cause.
+    """
+    return getattr(getattr(err.__cause__, "rcvd", None), "code", None)
+
+
+def is_user_blocked(err: BaseException) -> bool:
+    """True if ``err`` was raised for a 4003 close (temporary user block)."""
+    return _close_code(err) == USER_BLOCKED_CLOSE_CODE
+
+
+def is_user_disabled(err: BaseException) -> bool:
+    """True if ``err`` was raised for a 4006 close (user disabled)."""
+    return _close_code(err) == USER_DISABLED_CLOSE_CODE
+
+
+# The token itself. ``binding``, ``public_key_pin`` and ``client_uuid``
+# describe the Miniserver and this client, not the token: they must survive
+# a token reset. The library reads the pin and the uuid only for a matching
+# ``binding``; without it a reset would drop the pin and register a new
+# client on the Miniserver.
+_EMPTY_TOKEN_FIELDS = {"token": "", "hash_alg": "", "valid_until": ""}
+_TOKEN_ONLY_FIELDS = ("unsecure_password",)
+
+
+def cleared_token_data(data: dict) -> dict:
+    """``data`` without the token, keeping the binding, pin and client uuid."""
+    new_data = {**data, **_EMPTY_TOKEN_FIELDS}
+    for key in _TOKEN_ONLY_FIELDS:
+        new_data.pop(key, None)
+    return new_data
+
+
+def clear_stored_token(hass: HomeAssistant, config_entry: ConfigEntry) -> None:
+    """Drop the stored token of ``config_entry`` (see ``cleared_token_data``)."""
+    hass.config_entries.async_update_entry(
+        config_entry, data=cleared_token_data(dict(config_entry.data))
+    )
 
 
 class _ConfigEntryTokenStore:
@@ -32,29 +98,29 @@ class _ConfigEntryTokenStore:
         self._entry = config_entry
 
     def load(self) -> dict | None:
+        # Also returned without a token: the library reads the public key
+        # pin and client uuid from it and ignores an empty token itself.
         data = self._entry.data
-        if not data.get("token"):
+        if not data:
             return None
         return dict(data)
 
     def save(self, token: dict | None) -> None:
         try:
             if token is None:
-                new_data = {
-                    **self._entry.data,
-                    "token": "",
-                    "hash_alg": "",
-                    "valid_until": "",
-                }
-                new_data.pop("binding", None)
-                new_data.pop("unsecure_password", None)
+                new_data = cleared_token_data(dict(self._entry.data))
             else:
                 # token, valid_until, hash_alg, unsecure_password, binding
                 new_data = {**self._entry.data, **token}
+            # The password is only needed for the first login. Once a token
+            # is stored, it leaves the options in the same update.
+            new_options = dict(self._entry.options)
+            if token is not None:
+                new_options.pop(CONF_PASSWORD, None)
             # ``async_update_entry`` is the supported way to mutate a
             # ConfigEntry's data from a coordinator.
             self._hass.config_entries.async_update_entry(
-                self._entry, data=new_data
+                self._entry, data=new_data, options=new_options
             )
             _LOGGER.info(
                 "Persisted Loxone token for config entry %s (valid until %s)",
@@ -68,8 +134,17 @@ class _ConfigEntryTokenStore:
 
 
 def _collect_control_uuids(structure_file: dict) -> frozenset[str]:
-    """Collect the UUIDs of all controls and subcontrols (``uuidAction``)."""
+    """Collect the UUIDs of all controls and subcontrols (``uuidAction``).
+
+    The message center is not in ``controls`` but in its own top-level
+    ``messageCenter`` section; its UUIDs are included so that its commands
+    (``getEntries/2``) are routed when several Miniservers are set up.
+    """
     uuids: set[str] = set()
+    for key, entry in (structure_file.get("messageCenter") or {}).items():
+        uuids.add(key)
+        if isinstance(entry, dict) and entry.get("uuidAction"):
+            uuids.add(entry["uuidAction"])
     for key, control in (structure_file.get("controls") or {}).items():
         uuids.add(key)
         if not isinstance(control, dict):
@@ -96,7 +171,8 @@ class LoxoneCoordinator(DataUpdateCoordinator):
             update_method=None,  # Not polling!
         )
         self._username = config_entry.options[CONF_USERNAME]
-        self._password = config_entry.options[CONF_PASSWORD]
+        # Empty once the token is stored (see ``_ConfigEntryTokenStore.save``).
+        self._password = config_entry.options.get(CONF_PASSWORD, "")
         self._host = config_entry.options[CONF_HOST]
         self._port = config_entry.options[CONF_PORT]
         self._verify_ssl = config_entry.options.get(
@@ -120,6 +196,12 @@ class LoxoneCoordinator(DataUpdateCoordinator):
         # it is flipped by the ``run()`` supervisor's on_state
         # callback in ``__init__.py``.
         self.connection_available: bool = True
+        # #466: last values of the Intercom Gen 2 states, for entities
+        # added after the Miniserver's initial state push (an entity
+        # enabled later, a reply button discovered from a state).
+        # Cleared when the connection goes down.
+        self.intercom_state_values: dict[str, object] = {}
+        self._intercom_state_uuids: frozenset[str] = frozenset()
 
     async def async_config_entry_first_refresh(self) -> None:
         _LOGGER.debug("async_config_entry_first_refresh")
@@ -140,6 +222,7 @@ class LoxoneCoordinator(DataUpdateCoordinator):
             # The library loads the stored token (if it matches this
             # connection) and saves every new token through the store.
             token_store=_ConfigEntryTokenStore(self.hass, self.config_entry),
+            client_info=CLIENT_INFO,
         )
         try:
             session = async_get_clientsession(self.hass)
@@ -162,6 +245,8 @@ class LoxoneCoordinator(DataUpdateCoordinator):
             configuration_url=self._configuration_url,
         )
         self._control_uuids = _collect_control_uuids(self.api.structure_file)
+        self._intercom_state_uuids = intercom_state_uuids(self.api.structure_file)
+        self.intercom_state_values.clear()
 
         return None
 
@@ -186,7 +271,22 @@ class LoxoneCoordinator(DataUpdateCoordinator):
             return False
         self.miniserver.lox_config.json = structure_file
         self.miniserver.configuration_url = self._configuration_url
+        # #466: the state uuids may have changed with the new structure
+        # file (e.g. after a firmware update); keep forwarding the right ones.
+        self._intercom_state_uuids = intercom_state_uuids(structure_file)
         return True
+
+    def update_intercom_states(self, message) -> dict:
+        """Cache and return the Intercom Gen 2 states contained in ``message``."""
+        if not self._intercom_state_uuids or not isinstance(message, dict):
+            return {}
+        states = {
+            uuid: value
+            for uuid, value in message.items()
+            if uuid in self._intercom_state_uuids
+        }
+        self.intercom_state_values.update(states)
+        return states
 
     def owns_uuid(self, uuid: str) -> bool:
         """Return True if ``uuid`` is a control or subcontrol of this Miniserver.

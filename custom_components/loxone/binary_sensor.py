@@ -3,28 +3,23 @@
 from __future__ import annotations
 
 import logging
-from typing import Literal
 
-import homeassistant.helpers.config_validation as cv
-import voluptuous as vol
 from homeassistant.components.binary_sensor import (BinarySensorDeviceClass,
                                                     BinarySensorEntity)
-from homeassistant.components.sensor import CONF_STATE_CLASS
 from homeassistant.config_entries import ConfigEntry
-from homeassistant.const import (CONF_DEVICE_CLASS, CONF_NAME,
-                                 CONF_UNIT_OF_MEASUREMENT, CONF_VALUE_TEMPLATE,
+from homeassistant.const import (CONF_VALUE_TEMPLATE,
                                  STATE_OFF, STATE_ON, STATE_UNKNOWN)
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers.dispatcher import async_dispatcher_connect
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
+from homeassistant.const import Platform
 from . import LoxoneEntity
-from .const import CONF_ACTIONID, DOMAIN, SENDDOMAIN
-from .helpers import (add_room_and_cat_to_value_values, get_all,
-                      get_or_create_device)
+from .controls import SetupContext, build_control_entities
+from .controls.base import ControlEntity
+from .helpers import (get_or_create_device)
 from .miniserver import get_miniserver_from_hass
-from .window_monitor import LoxoneWindowContactSensor, window_contacts
 
 _LOGGER = logging.getLogger(__name__)
 NEW_SENSOR = "binairy_sensors"
@@ -66,43 +61,7 @@ async def async_setup_entry(
     loxconfig = miniserver.lox_config.json
     entities = []
 
-    for sensor in get_all(loxconfig, "InfoOnlyDigital"):
-        sensor = add_room_and_cat_to_value_values(loxconfig, sensor)
-        sensor.update({"type": "digital"})
-        entities.append(LoxoneDigitalSensor(**sensor))
-
-    for sensor in get_all(loxconfig, "PresenceDetector"):
-        sensor = add_room_and_cat_to_value_values(loxconfig, sensor)
-        sensor.update({"type": "presence"})
-        entities.append(LoxoneDigitalSensor(**sensor))
-
-    for sensor in get_all(loxconfig, "SmokeAlarm"):
-        sensor = add_room_and_cat_to_value_values(loxconfig, sensor)
-        sensor.update({"type": "smoke"})
-        entities.append(LoxoneDigitalSensor(**sensor))
-
-    # Dave: register shading-output binary sensors for IRoomControllerV2.
-    # "On" means the room's HVAC/fan coil is struggling to keep up with cooling
-    # demand and is requesting the shades be lowered to help - not that the
-    # shades are physically down, so no BinarySensorDeviceClass fits cleanly.
-    for climate_id in get_all(loxconfig, "IRoomControllerV2"):
-        climate = add_room_and_cat_to_value_values(loxconfig, climate_id)
-        if "shadingOut" in climate["states"]:
-            shading = {
-                "parent_id": climate["uuidAction"],
-                "uuidAction": climate["states"]["shadingOut"],
-                "type": "shading",
-                "room": climate.get("room", ""),
-                "cat": climate.get("cat", ""),
-                "name": f"{climate['name']} - Shade Assist Requested",
-            }
-            entities.append(LoxoneDigitalSensor(**shading))
-    # #524: one window binary sensor per WindowMonitor contact (the lock
-    # state is part of the contact's enum sensor, see window_monitor.py).
-    try:
-        entities.extend(LoxoneWindowContactSensor(contact) for contact in window_contacts(loxconfig))
-    except Exception:
-        _LOGGER.exception("Skipping WindowMonitor controls")
+    # #524 WindowMonitor contact sensors: see controls/window_monitor.py.
 
     @callback
     def async_add_binary_sensors(_):
@@ -115,28 +74,34 @@ async def async_setup_entry(
             async_add_binary_sensors,
         )
     )
+    entities.extend(
+        build_control_entities(
+            Platform.BINARY_SENSOR,
+            SetupContext(hass, config_entry, miniserver, loxconfig, async_add_entities),
+        )
+    )
     async_add_entities(entities)
 
 
-class LoxoneDigitalSensor(LoxoneEntity, BinarySensorEntity):
+class LoxoneDigitalSensor(ControlEntity, BinarySensorEntity):
     """Representation of a binary Loxone device."""
 
     _attr_is_on: bool | None = None
     _attr_state: None = None
     _attr_available = False
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, control: dict):
+        super().__init__(control)
         self._attr_state = STATE_UNKNOWN
         self._attr_is_on = None
         self._from_loxone_config = False
 
-        if (
-            "type" in kwargs
-            and "room" in kwargs
-            and "cat" in kwargs
-            and hasattr(self, "states")
-        ):
+        # The ventilation factory passes a dict that is not a structure control
+        # (no states). Decide from the dict, before self.states is set.
+        from_structure = all(key in control for key in ("type", "room", "cat", "states"))
+        self.states = control.get("states") or {}
+
+        if from_structure:
             self._from_loxone_config = True
             if self.type == "smoke":
                 # PS-04: read the smoke *level* (any level > 0 is a smoke
@@ -153,8 +118,8 @@ class LoxoneDigitalSensor(LoxoneEntity, BinarySensorEntity):
             self._state_uuid = self.uuidAction
 
         self._state = STATE_UNKNOWN
-        self._format = self._get_format(kwargs.get("details", {}).get("format", ""))
-        self._parent_id = kwargs.get("parent_id", None)
+        self._format = self._get_format(self.details.get("format", ""))
+        self._parent_id = control.get("parent_id", None)
         self._on_state = STATE_ON
         self._off_state = STATE_OFF
         self._attr_available = True

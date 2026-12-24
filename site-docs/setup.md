@@ -1,0 +1,123 @@
+# Setup and configuration
+
+Add the recorder exclusion before you use the integration, then choose a local or cloud connection.
+
+## Recorder configuration (important)
+
+!!! warning "Add this before you use the integration"
+    A Loxone system generates a few thousand events per day. Without this exclusion, Home Assistant records all of them and the database can grow very quickly. Add it to your `configuration.yaml`.
+
+```yaml
+recorder:
+  exclude:
+    event_types:
+      - loxone_event
+```
+
+## Config for the gen2 miniserver
+If you have the gen2 miniserver you should connect via local access. It is more reliable and faster than a cloud connection.
+
+### Config for cloud connection
+Please use this only in case local access is not possible.
+
+Example:
+- Miniserver Ip: https://dns.loxonecloud.com/123456789ABC
+- Port: 443
+
+Change 123456789ABC to your miniserver Serial Number.
+
+For Loxone Remote Connect use `connect.loxonecloud.com/123456789ABC` as the Miniserver Ip. If Loxone refuses to give out the address, the integration stops connecting and shows Loxone's message as a repair issue. Connect over the local network or a VPN instead, then reload the integration.
+
+### HTTPS hints
+The integration shows a repair issue when:
+
+- the Miniserver supports HTTPS but the integration connects over plain HTTP (the issue names the host to use for TLS),
+- the TLS certificate of the Miniserver has expired.
+
+## LightControllerV2 Sub-Controls
+
+Each `LightControllerV2` in Loxone groups individual lighting outputs (dimmers, color pickers, switches) as sub-controls. These are registered in the Home Assistant entity registry but **disabled by default** to keep the UI clean.
+
+To access individual light outputs:
+
+1. Open **Settings → Devices & Services → Entities**
+2. Filter by your LightControllerV2 device
+3. Enable the sub-control entities you want to use (dimmer, color picker, etc.)
+
+The integration option **"Generate sub-controls for LightControllerV2"** controls the default enabled state for newly created sub-control entities. When enabled, new sub-controls start as enabled; when disabled (the default), they start as disabled but remain visible in the entity registry for manual activation.
+
+## Room controller: set temperature
+
+These two integration options control what happens when a temperature is set on an `IRoomControllerV2` while it runs in an automatic mode, for example from the thermostat card or by voice ("Alexa, set the kitchen to 22 degrees").
+
+- **Room controller: set temperature as**
+    - **Comfort temperature adjustment** (default): adjusts the comfort temperature until the scheduled comfort period ends. This is the behaviour of earlier versions.
+    - **Manual override (fixed setpoint)**: starts the Loxone manual override timer at the requested temperature, as the Loxone app does. The controller stays in its automatic mode and returns to the schedule when the timer ends. A new temperature while an override runs replaces it.
+- **Room controller: manual override length in hours**: how long the manual override lasts. Default 4, minimum 0.5. The Miniserver needs an end time, so an override without one is not possible.
+- While an override runs, the climate entity shows its end in the attribute `override_until` (local time, taken from the Miniserver's override timer). It is empty when no timer runs.
+
+Manual operating modes and heat/cool ranges are not affected by these options. Voice assistants cannot pass a duration with the temperature, so voice commands always use the configured length.
+
+### Temporary temperature for a chosen time
+
+The service `loxone.set_temporary_temperature` holds an `IRoomControllerV2` at a fixed temperature for a duration you choose, for automations and scripts. It starts the same Loxone manual override timer (`override/3/{until}/{temp}`), whatever the option above is set to. When the time is up, the Miniserver itself returns the room controller to the mode its schedule asks for, so this also works if Home Assistant restarts in between. A new call while an override runs replaces it; the **Schedule** preset ends it early.
+
+```yaml
+action: loxone.set_temporary_temperature
+target:
+  entity_id: climate.kitchen
+data:
+  temperature: 23
+  duration: "01:30:00"  # optional, default: the override length option above
+```
+
+The room controller must be in an automatic operating mode; in a manual mode or when it is off there is no schedule to return to, and the call fails. The duration must be between one minute and 24 hours.
+
+## Mood scenes
+
+With the integration option **"Generate scenes"** turned on, the integration creates a scene for every mood of every `LightControllerV2`, named `<controller>-<mood>` (for example `Kitchen-Evening`). Activating the scene switches the controller to that mood. The scenes are created after a short delay, set by **"Delay for the scene generation if enabled"**, so that the light entities exist first.
+
+The option is set per Miniserver: each integration entry creates scenes only for the light controllers of its own Miniserver. Controllers with the same name on different Miniservers get separate scenes with the same name, so rename them if you expose them to a voice assistant.
+
+## Miniserver firmware update
+
+The Miniserver's device has a **Firmware** update entity. It is **disabled by default**, because it contacts Loxone's update server. To turn it on:
+
+1. Open **Settings → Devices & services → PyLoxone** and click your Miniserver device.
+2. Open the disabled **Firmware** entity. If it is not listed, show disabled entities first.
+3. Click the gear icon, switch **Enabled** on, and click **Update**.
+
+After a few seconds the entity appears. Once enabled, it shows the installed firmware and the latest release Loxone has published.
+
+If the available version is newer than the installed one, the update is listed under **Settings → System → Updates**, next to updates from other integrations.  Open it to see the installed and the latest version and a **Release notes** link to Loxone's changelog. There is no  "Update" button, because updates have to be installed with Loxone Config or the Loxone app.
+
+The latest version is read from Loxone's public update check (`https://update.loxone.com/updatecheck.xml`) every 6 hours, and only while the entity is enabled. The check lists a release for each kind of Miniserver. Loxone does not document which entry belongs to which hardware, so the entity assumes they are for Gen 1, Gen 2 and Compact and uses the one for your Miniserver's type; if the type is not known, it uses the lowest of them. The request carries no serial number or any other information about your Miniserver. As long as the entity stays disabled, Home Assistant never contacts Loxone; disabling it again stops the check.
+
+## Log Configuration
+Use the following settings if you paste a log into a issue:
+
+```yaml
+logger:
+  default: warning
+  logs:
+    homeassistant: warning
+    homeassistant.helpers: warning
+    custom_components.loxone: debug
+    pyloxone_api.connection: debug
+```
+
+The Loxone communication lives in the [pyloxone-api](https://github.com/JoDehli/pyloxone-api) package, which is a separate package (logger name `pyloxone_api`, not `custom_components.loxone`). Use `pyloxone_api.connection: debug` to see the login steps (`authwithtoken`, `gettoken`, ...).
+
+## Token storage
+
+After a successful login the integration saves the Loxone token in its config entry (`.storage/core.config_entries` in your Home Assistant config folder). The token is bound to the host, port and user of the entry. It is used for later starts so that no password login is needed. A token for a different host, port or user is ignored.
+
+- The password is only needed for the first login. Once the token is stored, the password is removed from the config entry. On update from an older version, the password is removed only if the stored token is one the integration can use (it has the binding written by this version). Tokens from older versions are ignored, so the password is kept until the first login succeeds.
+- Without a token, the integration asks for the password again (reauth). This happens after the token was rejected, or after a host, port or user change.
+- The token lifetime is set by the Miniserver; the integration does not store an expiry of its own. After a long downtime the token may have expired, and then the reauth prompt appears.
+- The password is kept in the config entry only until the first successful login. The `password` line in `configuration.yaml` (YAML import) is not affected by this and is still plain text.
+- A token reset keeps the host/port/user binding, the pinned public key and the client id. The integration stays the same client ("Home Assistant") in the Miniserver's token list.
+- If the Miniserver later presents a different public key (for example after it was replaced or reset), the integration stops connecting and shows a repair issue under **Settings > System > Repairs**. Confirm it only if you know why the key changed: the integration then forgets the old key, reloads and pins the new one. Token, binding and client id stay.
+- Treat the `.storage` folder as sensitive: the stored token logs in as your Loxone user.
+- Downgrading is not supported: once an entry has been migrated to version 5 by this version, older releases (0.10.2 and before) refuse it with `migration_error`. Take a Home Assistant backup before you update if you may need to go back.
+- Removing the integration tries to invalidate the token on the Miniserver. This only works while the connection is still open; otherwise the token expires on its own.

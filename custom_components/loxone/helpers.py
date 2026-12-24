@@ -10,7 +10,12 @@ import json
 import re
 
 from .const import DOMAIN, cfmt
+from homeassistant.helpers.device_registry import DeviceInfo
+from homeassistant.const import UnitOfTemperature
 from homeassistant.util import dt as dt_util
+
+# msInfo.tempUnit in the structure file: 0 = °C, 1 = °F
+MS_TEMP_UNITS = {0: UnitOfTemperature.CELSIUS, 1: UnitOfTemperature.FAHRENHEIT}
 
 _COLOR_RE = re.compile(r"^\s*(hsv|temp)\s*\(([^()]*)\)\s*$")
 
@@ -88,10 +93,19 @@ def get_or_create_device(device_uuid, device_name, device_type, device_room):
             "model": device_type,
             "suggested_area": device_room,
         }
-    return device_registry[device_uuid]
+    # DeviceInfo, not the stored dict: Home Assistant compares device info as a
+    # dataclass, and passing a mapping is deprecated.
+    return DeviceInfo(**device_registry[device_uuid])
 
 
 def map_range(value, in_min, in_max, out_min, out_max):
+    """Map value from [in_min, in_max] to [out_min, out_max].
+
+    An empty input range (in_min == in_max) has no defined mapping, so out_min
+    is returned instead of dividing by zero.
+    """
+    if in_max == in_min:
+        return out_min
     return out_min + (((value - in_min) / (in_max - in_min)) * (out_max - out_min))
 
 
@@ -165,9 +179,12 @@ def get_cat_name_from_cat_uuid(lox_config: dict, cat_uuid: str):
 
 
 def add_room_and_cat_to_value_values(loxconfig: dict, sensor: dict):
-    # Return a copy: the control dicts belong to the shared structure file, and
-    # rewriting them in place made a second call resolve a room *name* as a
-    # UUID, blanking the room for every platform after the first.
+    """Return a copy of ``sensor`` with room and category names instead of UUIDs.
+
+    The input is not changed: the structure dict is shared by all platforms,
+    and converting it in place would blank the room for the second platform
+    that reads the same control.
+    """
     return {
         **sensor,
         "room": get_room_name_from_room_uuid(loxconfig, sensor.get("room", "")),
@@ -200,16 +217,18 @@ def get_miniserver_type(t):
 
 
 def get_all(json_data, name):
-    controls = []
-    if isinstance(name, list):
-        for c in json_data["controls"].keys():
-            if json_data["controls"][c]["type"] in name:
-                controls.append(json_data["controls"][c])
-    else:
-        for c in json_data["controls"].keys():
-            if json_data["controls"][c]["type"] == name:
-                controls.append(json_data["controls"][c])
-    return controls
+    """Return all controls whose type is ``name`` (or one of the types in a list).
+
+    Missing ``controls`` sections and controls without a ``type`` are skipped
+    instead of raising a KeyError.
+    """
+    types = name if isinstance(name, list) else [name]
+    controls = (json_data or {}).get("controls") or {}
+    return [
+        control
+        for control in controls.values()
+        if isinstance(control, dict) and control.get("type") in types
+    ]
 
 
 def clean_unit(lox_format):
@@ -222,7 +241,49 @@ def clean_unit(lox_format):
         return unit
     return lox_format
 
-LOXONE_EPOCH = dt_util.parse_datetime("2009-01-01T00:00:00.000")
+
+def temperature_unit_from_format(
+    format_str: str | None, ms_temp_unit: int | None = None, hass=None
+) -> str:
+    """Temperature unit from a Loxone format string such as ``%.1f°F``.
+
+    The Miniserver sends temperatures in the unit set in Loxone Config;
+    the format string usually carries it. Room controllers often use a bare
+    degree sign (``%.1f°``), which says nothing about the unit. Then use the
+    Miniserver's own unit (``msInfo.tempUnit``), then Home Assistant's unit
+    system for firmware that does not send it, and Celsius as last resort.
+    """
+    if format_str:
+        if "F" in format_str:
+            return UnitOfTemperature.FAHRENHEIT
+        if "C" in format_str:
+            return UnitOfTemperature.CELSIUS
+    if ms_temp_unit in MS_TEMP_UNITS:
+        return MS_TEMP_UNITS[ms_temp_unit]
+    if hass is not None:
+        return hass.config.units.temperature_unit
+    return UnitOfTemperature.CELSIUS
+
+
+# The Loxone epoch is UTC. It must be timezone-aware: a naive datetime's
+# .timestamp() uses the host's local time zone.
+LOXONE_EPOCH = datetime.datetime(2009, 1, 1, tzinfo=datetime.timezone.utc)
+
+def is_placeholder_value_table(message: dict, text_uuids: set) -> bool:
+    """Tell whether ``message`` is a Miniserver placeholder value table (#613).
+
+    While a program starts, the Miniserver sends value tables in which every
+    state is 0.0, text states included. ``text_uuids`` collects every UUID
+    that has arrived as text so far (kept per config entry, filled here).
+    A message is a placeholder only if it holds such a UUID as a non-text
+    value and every value in it is exactly 0.0. A real all-zero table has no
+    text UUID, so it passes; the worst case is the previous behaviour.
+    """
+    text_uuids.update(k for k, v in message.items() if isinstance(v, str))
+    if not any(k in text_uuids and not isinstance(v, str) for k, v in message.items()):
+        return False
+    return all(not isinstance(v, str) and v == 0 for v in message.values())
+
 
 def get_datetime_from_loxone(timestamp: float):
     timestamp /= 1000
