@@ -20,6 +20,11 @@ def _empty_device_registry(monkeypatch):
     monkeypatch.setattr(helpers, "device_registry", {})
 
 
+@pytest.fixture(autouse=True)
+def group_entities_by_room():
+    """Keep the grouping on (tests/conftest.py turns it off)."""
+
+
 def _irc(uuid, name, room, fancoil=True, **states):
     return {
         "uuidAction": uuid, "name": name, "type": "IRoomControllerV2",
@@ -34,7 +39,7 @@ def _control(uuid, name, type_, room="r1", cat="c-hvac", **extra):
 
 def _build(platform, *controls):
     config = {
-        "rooms": {"r1": {"name": "Den"}, "r2": {"name": "Attic"}},
+        "rooms": {"r1": {"name": "Den"}, "r2": {"name": "Attic"}, "r0": {"name": "Not Assigned", "default": True}},
         "cats": {"c-hvac": {"name": "HVAC"}},
         "controls": {c["uuidAction"]: c for c in controls},
     }
@@ -110,10 +115,52 @@ def test_controls_in_the_room_are_on_the_room_controller(platform, type_):
 
 @pytest.mark.parametrize(
     ("room", "controller_rooms"),
-    [("r1", ["r1", "r1"]), ("r1", ["r2"]), ("", ["", "r2"])],
-    ids=["two controllers", "other room", "no room"],
+    [("r1", ["r1", "r1"]), ("r0", ["r2"]), ("", ["", "r2"])],
+    ids=["two controllers", "default room", "no room"],
 )
 def test_other_controls_keep_their_own_device(room, controller_rooms):
     ircs = [_irc(f"irc{i}", f"Climate {i}", r) for i, r in enumerate(controller_rooms)]
     (entity,) = _build(Platform.SWITCH, *ircs, _control("ctl", "Den Thing", "Switch", room=room))
     assert entity.device_info["identifiers"] == {(DOMAIN, "ctl")}
+
+
+def test_controls_of_a_room_without_a_controller_share_a_room_device():
+    controls = [_control(f"ctl{i}", f"Thing {i}", "Switch", room="r1") for i in range(2)]
+    entities = _build(Platform.SWITCH, _irc("irc", "Attic Climate", "r2"), *controls)
+    assert len(entities) == 2
+    for entity in entities:
+        info = entity.device_info
+        assert (info["identifiers"], info["name"], info["model"]) == ({(DOMAIN, "r1")}, "Den", "Room")
+
+
+async def test_upgrade_keeps_entities_and_moves_them_to_the_room(
+    hass, mock_connection, mock_entry, setup_loxone_entry, monkeypatch
+):
+    """An installation from before the grouping keeps its entity IDs."""
+    from homeassistant.helpers import device_registry as dr
+    from homeassistant.helpers import entity_registry as er
+
+    registry = er.async_get(hass)
+
+    def entity_ids():
+        entries = er.async_entries_for_config_entry(registry, mock_entry.entry_id)
+        return {(e.domain, e.unique_id): e.entity_id for e in entries}
+
+    def device_name(entity_id):
+        return dr.async_get(hass).async_get(registry.async_get(entity_id).device_id).name
+
+    with monkeypatch.context() as patch:
+        patch.setattr("custom_components.loxone.controls.group_by_room", lambda entities, ctx: None)
+        await setup_loxone_entry(mock_entry)
+        before = entity_ids()
+        assert device_name("button.hall_introduce_pushbutton") == "Introduce Pushbutton"
+
+    await hass.config_entries.async_reload(mock_entry.entry_id)
+    await hass.async_block_till_done()
+
+    assert before
+    assert entity_ids() == before
+    assert device_name("button.hall_introduce_pushbutton") == "Hall"
+    assert device_name("light.bedroom_standalone_dimmer") == "Bedroom Controller"
+    # Named after its device, so it keeps it.
+    assert device_name("sensor.parlour_second_window_monitor_open") == "Second Window Monitor"

@@ -82,7 +82,7 @@ async def test_an_entity_without_state_attributes_keeps_its_unique_id(
     await setup_loxone_entry(mock_entry)
     history = AsyncMock(return_value=ENTRIES)
     hass.data[DOMAIN][mock_entry.entry_id].api.get_control_history = history
-    entity_id = "light.bedroom_bedroom_controller_standalone_dimmer"
+    entity_id = "light.bedroom_standalone_dimmer"
     assert "uuid" not in hass.states.get(entity_id).attributes
 
     await hass.services.async_call(

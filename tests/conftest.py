@@ -183,3 +183,12 @@ def setup_loxone_entry(hass):
         return entry
 
     return _setup
+
+
+@pytest.fixture(autouse=True)
+def group_entities_by_room(monkeypatch):
+    """Dave: one device per control, as upstream has it, so its tests and
+    snapshots stay unchanged. Tests of the grouping (controls/room_devices.py)
+    override this fixture.
+    """
+    monkeypatch.setattr("custom_components.loxone.controls.group_by_room", lambda entities, ctx: None)

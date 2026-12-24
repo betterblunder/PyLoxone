@@ -655,7 +655,7 @@
     "attributes": {
       "category": "Energy",
       "device_type": "digital",
-      "friendly_name": "Bedroom Controller Breaker 1",
+      "friendly_name": "Breaker 1",
       "platform": "loxone",
       "room": "Bedroom",
       "state_uuid": "63746c3a-0112-9656-ffff-b657220313a4000018",
@@ -665,22 +665,22 @@
       "entry_type": "None",
       "hw_version": null,
       "manufacturer": "Loxone",
-      "model": "RoomControllerV2",
+      "model": "digital",
       "model_id": null,
-      "name": "Bedroom Controller",
+      "name": "Breaker 1",
       "suggested_area": "Bedroom",
       "sw_version": null,
       "via_device": null
     },
     "device_identifiers": [
       [
-        "63746c3a-0126-9647-ffff-f6f6d20436f6000038",
+        "63746c3a-0112-9656-ffff-b657220313a4000018",
         "loxone"
       ]
     ],
     "disabled": false,
     "domain": "binary_sensor",
-    "entity_id": "binary_sensor.bedroom_bedroom_controller_breaker_1",
+    "entity_id": "binary_sensor.bedroom_breaker_1",
     "original_name": "Breaker 1",
     "registry": {
       "capabilities": null,
@@ -1455,7 +1455,7 @@
   },
   {
     "attributes": {
-      "friendly_name": "Bedroom Controller Standalone Dimmer",
+      "friendly_name": "Standalone Dimmer",
       "icon": "mdi:brightness-6",
       "supported_color_modes": [
         "brightness"
@@ -1466,22 +1466,22 @@
       "entry_type": "None",
       "hw_version": null,
       "manufacturer": "Loxone",
-      "model": "RoomControllerV2",
+      "model": "Dimmer",
       "model_id": null,
-      "name": "Bedroom Controller",
+      "name": "Standalone Dimmer",
       "suggested_area": "Bedroom",
       "sw_version": null,
       "via_device": null
     },
     "device_identifiers": [
       [
-        "63746c3a-0126-9647-ffff-f6f6d20436f6000038",
+        "63746c3a-019f-9616-ffff-4616c6f6e652000159",
         "loxone"
       ]
     ],
     "disabled": false,
     "domain": "light",
-    "entity_id": "light.bedroom_bedroom_controller_standalone_dimmer",
+    "entity_id": "light.bedroom_standalone_dimmer",
     "original_name": "Standalone Dimmer",
     "registry": {
       "capabilities": {
@@ -1502,7 +1502,7 @@
   },
   {
     "attributes": {
-      "friendly_name": "Bedroom Controller EIB Dimmer",
+      "friendly_name": "EIB Dimmer",
       "icon": "mdi:brightness-4",
       "supported_color_modes": [
         "brightness"
@@ -1513,22 +1513,22 @@
       "entry_type": "None",
       "hw_version": null,
       "manufacturer": "Loxone",
-      "model": "RoomControllerV2",
+      "model": "Dimmer",
       "model_id": null,
-      "name": "Bedroom Controller",
+      "name": "EIB Dimmer",
       "suggested_area": "Bedroom",
       "sw_version": null,
       "via_device": null
     },
     "device_identifiers": [
       [
-        "63746c3a-0126-9647-ffff-f6f6d20436f6000038",
+        "63746c3a-01a3-9422-ffff-4696d6d65723000163",
         "loxone"
       ]
     ],
     "disabled": false,
     "domain": "light",
-    "entity_id": "light.bedroom_bedroom_controller_eib_dimmer",
+    "entity_id": "light.bedroom_eib_dimmer",
     "original_name": "EIB Dimmer",
     "registry": {
       "capabilities": {
