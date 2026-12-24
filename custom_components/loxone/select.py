@@ -14,10 +14,11 @@ from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
-from . import LoxoneEntity
+from homeassistant.const import Platform
 from .const import SENDDOMAIN
-from .helpers import (add_room_and_cat_to_value_values, get_all, get_or_create_device,
-                      parse_control_lock)
+from .controls import SetupContext, build_control_entities
+from .controls.base import ControlEntity
+from .helpers import parse_control_lock
 from .miniserver import get_miniserver_from_hass
 
 _LOGGER = logging.getLogger(__name__)
@@ -103,31 +104,42 @@ async def async_setup_entry(
     loxconfig = miniserver.lox_config.json
     entities = []
 
-    for select_entity in get_all(loxconfig, ["Radio"]):
-        select_entity = add_room_and_cat_to_value_values(loxconfig, select_entity)
-        try:
-            # PS-19: a Radio without any outputs yields options == [],
-            # which Home Assistant rejects - skip it with a log instead of
-            # failing the whole platform.
-            options, _, _, _ = build_option_maps(select_entity.get("details") or {})
-            if not options:
-                _LOGGER.warning(
-                    "Skipping Radio control %s: it has no outputs, a select needs at least one option",
-                    select_entity.get("name", select_entity.get("uuidAction", "?")),
-                )
-                continue
-            entities.append(LoxoneSelect(**select_entity))
-        except Exception:
-            _LOGGER.exception("Skipping Radio control %s", select_entity.get("name", "?"))
-
+    entities.extend(
+        build_control_entities(
+            Platform.SELECT,
+            SetupContext(hass, config_entry, miniserver, loxconfig, async_add_entities),
+        )
+    )
     async_add_entities(entities)
 
 
-class LoxoneSelect(LoxoneEntity, SelectEntity):
+def radio_entities(control: dict) -> list:
+    """The select entity of one Radio control, or nothing if it cannot be built.
+
+    PS-19: a Radio without any outputs yields no options, which Home Assistant
+    rejects. Such a control is skipped with a log instead of failing the whole
+    platform.
+    """
+    try:
+        options, _, _, _ = build_option_maps(control.get("details") or {})
+        if not options:
+            _LOGGER.warning(
+                "Skipping Radio control %s: it has no outputs, a select needs at least one option",
+                control.get("name", control.get("uuidAction", "?")),
+            )
+            return []
+        return [LoxoneSelect(control)]
+    except Exception:
+        _LOGGER.exception("Skipping Radio control %s", control.get("name", "?"))
+        return []
+
+
+class LoxoneSelect(ControlEntity, SelectEntity):
     """Representation of a Loxone Radio block as a select entity."""
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, control: dict):
+        super().__init__(control)
+        self.states = control.get("states") or {}
         """Initialize the Loxone select."""
         self._icon = None
         self._locked = None
@@ -139,9 +151,6 @@ class LoxoneSelect(LoxoneEntity, SelectEntity):
             self._all_off_num
         ) = build_option_maps(self.details)
         self._attr_current_option = None
-
-        self.type = "Radio"
-        self._attr_device_info = get_or_create_device(self.unique_id, self.name, self.type, self.room)
 
     @property
     def should_poll(self):

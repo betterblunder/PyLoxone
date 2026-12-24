@@ -10,7 +10,7 @@ Miniserver:
                           that structure file instead of talking to the network,
                           records every outbound command, and lets a test push a
                           state message to the entities with ``feed(uuid, value)``
-* ``mock_entry``       -- a config entry shaped like a real one (version 4,
+* ``mock_entry``       -- a config entry shaped like a real one (version 5,
                           connection settings in ``options``)
 
 ``enable_custom_integrations`` is re-defined here so that ``custom_components``
@@ -26,7 +26,7 @@ import copy
 import json
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import AsyncMock, Mock, patch
 
 import pytest
 from pytest_homeassistant_custom_component.common import MockConfigEntry
@@ -55,7 +55,21 @@ def enable_custom_integrations(hass):
 
 
 @pytest.fixture
-def mock_connection(hass, loxapp3, enable_custom_integrations):
+def offline_firmware_check(enable_custom_integrations):
+    """Keep the Miniserver firmware update check off the network.
+
+    Every entry setup starts that check (``update.py``). The tests that cover
+    it override this fixture and run the real check against a mocked answer.
+    """
+    with patch(
+        "custom_components.loxone.update.LoxoneFirmwareCoordinator._async_update_data",
+        new=AsyncMock(return_value=None),
+    ):
+        yield
+
+
+@pytest.fixture
+def mock_connection(hass, loxapp3, enable_custom_integrations, offline_firmware_check):
     """Replace the network side of ``LoxoneConnection``.
 
     ``open()`` seeds ``structure_file`` from the fixture and marks the socket
@@ -91,6 +105,9 @@ def mock_connection(hass, loxapp3, enable_custom_integrations):
         return self.connection
 
     async def _fake_run(self, on_state=None, callback=None, **kwargs):
+        # The integration's real message callback, for tests that push a
+        # state the way the listener does (``await api._fake_callback(...)``).
+        self._fake_callback = callback
         # The supervisor: report "connected", then stay up until close()
         # (entry unload) ends the session.
         if on_state is not None:
@@ -138,7 +155,7 @@ def mock_entry() -> MockConfigEntry:
     """
     return MockConfigEntry(
         domain="loxone",
-        version=4,
+        version=5,
         data={},
         options={
             "host": "miniserver.test",

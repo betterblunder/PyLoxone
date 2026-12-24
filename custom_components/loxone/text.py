@@ -13,10 +13,10 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
-from . import LoxoneEntity
 from .const import SENDDOMAIN
-from .helpers import (add_room_and_cat_to_value_values, get_all,
-                      get_or_create_device)
+from homeassistant.const import Platform
+from .controls import SetupContext, build_control_entities
+from .controls.base import ControlEntity
 from .miniserver import get_miniserver_from_hass
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,35 +45,26 @@ async def async_setup_entry(
     loxconfig = miniserver.lox_config.json
     entities = []
 
-    for text_entity in get_all(loxconfig, ["TextInput"]):
-
-        text_entity = add_room_and_cat_to_value_values(loxconfig, text_entity)
-        text_entity.update(
-            {
-                "config_entry": config_entry,
-            }
+    entities.extend(
+        build_control_entities(
+            Platform.TEXT,
+            SetupContext(hass, config_entry, miniserver, loxconfig, async_add_entities),
         )
-        new_text = LoxoneText(**text_entity)
-        entities.append(new_text)
-
+    )
     async_add_entities(entities)
 
 
-class LoxoneText(LoxoneEntity, TextEntity):
+class LoxoneText(ControlEntity, TextEntity):
     """Representation of a loxone text"""
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, control: dict):
+        super().__init__(control)
+        self.states = control.get("states") or {}
         """Initialize the Loxone text."""
         self._icon = None
         self._assumed = False
         # Unknown until the Miniserver sends the "text" state.
         self._attr_native_value = None
-
-        self.type = "TextInput"
-        self._attr_device_info = get_or_create_device(
-            self.unique_id, self.name, self.type, self.room
-        )
 
     @property
     def should_poll(self):

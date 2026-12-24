@@ -1,0 +1,34 @@
+name: Docs
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - "site-docs/**"
+      - "mkdocs.yml"
+      - "requirements-docs.txt"
+      - "BLUEPRINTS.md"
+      - "docs/CONNECTION_FLOW.md"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-docs.txt
+      # Render the Mermaid flow diagram from docs/CONNECTION_FLOW.md to SVG.
+      # The SVG is a build artifact (git-ignored), not committed.
+      - name: Render connection flow diagram
+        run: |
+          awk '/^```mermaid/{f=1;next} /^```/{if(f){exit}} f' docs/CONNECTION_FLOW.md > connection-flow.mmd
+          echo '{"args":["--no-sandbox"]}' > puppeteer.json
+          npx -y -p @mermaid-js/mermaid-cli@12.2.0 mmdc -i connection-flow.mmd -o site-docs/developer/connection-flow-light.svg -t default -b transparent -p puppeteer.json
+          npx -y -p @mermaid-js/mermaid-cli@12.2.0 mmdc -i connection-flow.mmd -o site-docs/developer/connection-flow-dark.svg -t dark -b transparent -p puppeteer.json
+      - run: mkdocs gh-deploy --force

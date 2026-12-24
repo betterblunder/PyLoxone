@@ -8,6 +8,7 @@ https://github.com/JoDehli/PyLoxone
 from functools import cached_property
 import json
 import logging
+from typing import Any
 
 from homeassistant.components.switch import SwitchEntity
 from homeassistant.config_entries import ConfigEntry
@@ -16,10 +17,12 @@ from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddEntitiesCallback
 from homeassistant.helpers.typing import ConfigType, DiscoveryInfoType
 
+from homeassistant.const import Platform
 from . import LoxoneEntity
 from .const import SENDDOMAIN
-from .helpers import (add_room_and_cat_to_value_values, get_all,
-                      get_or_create_device)
+from .controls import SetupContext, build_control_entities
+from .controls.base import ControlEntity
+from .helpers import (get_or_create_device)
 from .miniserver import get_miniserver_from_hass
 
 _LOGGER = logging.getLogger(__name__)
@@ -45,47 +48,16 @@ async def async_setup_entry(
     loxconfig = miniserver.lox_config.json
     entities = []
 
-    for switch_entity in get_all(loxconfig, ["Switch", "TimedSwitch", "Intercom", "IRoomControllerV2", "LightControllerV2"]):
-        switch_entity = add_room_and_cat_to_value_values(loxconfig, switch_entity)
-
-        if switch_entity["type"] in ["Switch"]:
-            new_switch = LoxoneSwitch(**switch_entity)
-            entities.append(new_switch)
-
-        elif switch_entity["type"] == "TimedSwitch":
-            new_switch = LoxoneTimedSwitch(**switch_entity)
-            entities.append(new_switch)
-
-        elif switch_entity["type"] == "Intercom":
-            if "subControls" in switch_entity:
-                for sub_name in switch_entity["subControls"]:
-                    subcontol = switch_entity["subControls"][sub_name]
-
-                    _ = subcontol
-                    _ = add_room_and_cat_to_value_values(loxconfig, _)
-                    _.update(
-                        {
-                            "name": "{} - {}".format(
-                                switch_entity["name"], subcontol["name"]
-                            )
-                        }
-                    )
-
-                    new_switch = LoxoneIntercomSubControl(**_)
-                    entities.append(new_switch)
-        elif switch_entity["type"] == "IRoomControllerV2":
-            states = switch_entity.get("states", {})
-            if "overrideEntries" in states:
-                override_kwargs = {**switch_entity, "type": "RoomControllerOverride"}
-                entities.append(LoxoneRoomControllerOverride(**override_kwargs))
-        elif switch_entity["type"] == "LightControllerV2":
-            if switch_entity.get("presence", None):
-                override_kwargs = {**switch_entity, "type": "PresenceDetectionSwitch"}
-                entities.append(LoxoneLightPresenceSwitch(**override_kwargs))
+    entities.extend(
+        build_control_entities(
+            Platform.SWITCH,
+            SetupContext(hass, config_entry, miniserver, loxconfig, async_add_entities),
+        )
+    )
     async_add_entities(entities)
 
 
-class LoxoneTimedSwitch(LoxoneEntity, SwitchEntity):
+class LoxoneTimedSwitch(ControlEntity, SwitchEntity):
     """Representation of a loxone switch"""
 
     _attr_available = False
@@ -93,8 +65,10 @@ class LoxoneTimedSwitch(LoxoneEntity, SwitchEntity):
     _attr_state: None = None
     _attr_assumed_state: None = None
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, control: dict):
+        # The device model has always been "TimeSwitch", not the control type.
+        super().__init__(control, model="TimeSwitch")
+        self.states = control.get("states") or {}
         self._attr_state = STATE_UNKNOWN
         self._attr_is_on = STATE_UNKNOWN
         self._icon = None
@@ -112,9 +86,6 @@ class LoxoneTimedSwitch(LoxoneEntity, SwitchEntity):
             self._deactivation_delay_total = ""
 
         self.type = "TimeSwitch"
-        self._attr_device_info = get_or_create_device(
-            self.unique_id, self.name, self.type, self.room
-        )
 
     @property
     def should_poll(self):
@@ -190,7 +161,7 @@ class LoxoneTimedSwitch(LoxoneEntity, SwitchEntity):
         return state_dict
 
 
-class LoxoneSwitch(LoxoneEntity, SwitchEntity):
+class LoxoneSwitch(ControlEntity, SwitchEntity):
     """Representation of a loxone switch"""
 
     _attr_available = False
@@ -198,8 +169,9 @@ class LoxoneSwitch(LoxoneEntity, SwitchEntity):
     _attr_state: None = None
     _attr_assumed_state: None = None
 
-    def __init__(self, **kwargs):
-        super().__init__(**kwargs)
+    def __init__(self, control: dict, *, model: str = "Switch"):
+        super().__init__(control, model=model)
+        self.states = control.get("states") or {}
         self._attr_state = STATE_UNKNOWN
         self._attr_is_on = STATE_UNKNOWN
 
@@ -208,9 +180,6 @@ class LoxoneSwitch(LoxoneEntity, SwitchEntity):
         self._assumed = False
 
         self.type = "Switch"
-        self._attr_device_info = get_or_create_device(
-            self.unique_id, self.name, self.type, self.room
-        )
 
     @property
     def should_poll(self):
@@ -265,13 +234,10 @@ class LoxoneSwitch(LoxoneEntity, SwitchEntity):
 
 
 class LoxoneIntercomSubControl(LoxoneSwitch):
-    def __init__(self, **kwargs):
-        LoxoneSwitch.__init__(self, **kwargs)
+    def __init__(self, control: dict):
+        super().__init__(control)
 
         self.type = "IntercomSubControl"
-        self._attr_device_info = get_or_create_device(
-            self.unique_id, self.name, self.type, self.room
-        )
 
     def turn_on(self, **kwargs):
         """Turn the switch on."""
@@ -318,7 +284,7 @@ class LoxoneRoomControllerOverride(LoxoneEntity, SwitchEntity):
     @cached_property
     def unique_id(self) -> str:
         """Return unique ID based on override state UUID."""
-        return f"{self.uuidAction}_override"
+        return f"{self.uuidAction}-override"
 
     def turn_on(self, **kwargs):
         """Trigger comfort override (mode 1)."""
@@ -362,10 +328,9 @@ class LoxoneLightPresenceSwitch(LoxoneSwitch):
 
     _attr_entity_category = EntityCategory.CONFIG
 
-    def __init__(self, **kwargs):
-        self._presence_id = kwargs["states"]["presence"]
-        super().__init__(**kwargs)
-        self._attr_device_info = get_or_create_device(self.uuidAction, self.name, "LightControllerV2", self.room)
+    def __init__(self, control: dict):
+        self._presence_id = control["states"]["presence"]
+        super().__init__(control, model="LightControllerV2")
         self.name = f"{self.name} Presence Detection"
 
     @cached_property
